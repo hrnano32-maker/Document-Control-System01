@@ -14,15 +14,40 @@ test('notification click preserves an open DAR and otherwise follows the app lin
   } }] });
   const handlers: Record<string, (event: any) => void> = {};
   const navigated: string[] = [], shown: string[] = [];
+  const notices: any[] = [];
+  const permission = { permission: 'granted' };
+  class ClickEvent extends Event {
+    detail: string;
+    constructor(type: string, options: {detail: string}) { super(type); this.detail = options.detail; }
+  }
   let draftOpen = true;
-  const serviceWorker = { addEventListener: (name: string, fn: (event: any) => void) => { handlers[name] = fn; }, register: async () => ({}) };
-  const document = { baseURI: 'https://example.test/Document-Control-System01/', getElementById: () => draftOpen ? {} : null };
+  const serviceWorker = { addEventListener: (name: string, fn: (event: any) => void) => { handlers[name] = fn; }, register: async () => ({ active: true, showNotification: async (title: string, options: object) => { notices.push({ title, ...options }); } }) };
+  const document = { visibilityState: 'visible', baseURI: 'https://example.test/Document-Control-System01/', getElementById: () => draftOpen ? {} : null };
   const window = { location: { origin: 'https://example.test', assign: (url: string) => navigated.push(url) }, addEventListener: () => {}, dispatchEvent: (event: Event) => { shown.push(event.type); } };
-  const context: any = { module: { exports: {} }, require: createRequire(import.meta.url), navigator: { serviceWorker }, document, window, URL, Event, console };
+  const context: any = { module: { exports: {} }, require: createRequire(import.meta.url), navigator: { serviceWorker }, document, window, URL, Event, CustomEvent: ClickEvent, Notification: permission, console };
   vm.runInNewContext(output.outputFiles[0].text, context);
   context.module.exports.initializePwa();
   const send = (url: string) => handlers.message({ data: { type: 'DCS_OPEN_NOTIFICATION', url } });
   const distribution = 'https://example.test/Document-Control-System01/?view=distribution';
+  const notify = context.module.exports.notifyBackgroundDar;
+  await notify('DAR-1', 1);
+  assert.equal(notices.length, 0);
+  document.visibilityState = 'hidden';
+  permission.permission = 'denied';
+  await notify('DAR-1', 1);
+  assert.equal(notices.length, 0);
+  permission.permission = 'granted';
+  await notify('DAR-1', 1);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].data.url, 'https://example.test/Document-Control-System01/?view=dar&darId=DAR-1');
+  send(notices[0].data.url);
+  assert.deepEqual(shown, ['dcs:dar-notification']);
+  draftOpen = false;
+  send(notices[0].data.url);
+  assert.deepEqual(shown, ['dcs:dar-notification', 'dcs:open-dar']);
+  assert.deepEqual(navigated, []);
+  shown.length = 0;
+  draftOpen = true;
   send(distribution);
   assert.deepEqual(navigated, []);
   assert.deepEqual(shown, ['dcs:dar-notification']);

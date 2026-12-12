@@ -2,6 +2,8 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useDcs } from '../context/DcsContext';
 import { isPendingDepartmentReceipt } from '../utils/distributionAccess';
 import { ChangePasswordModal } from './ChangePasswordModal';
+import { DccDarInbox } from './DccDarInbox';
+import { needsDccReview } from '../utils/darInbox';
 import { NanoLogo } from './NanoLogo';
 import {
   FileText,
@@ -38,7 +40,7 @@ export const Navbar: React.FC = () => {
   const [fontSize, setFontSize] = useState<'normal' | 'large' | 'extra-large'>('large');
   const userMenuRef = useRef<HTMLDivElement>(null);
 
-  const isDcc = currentUser.currentDept === 'DCC';
+  const isDcc = currentUser.userRole === 'DCC_ADMIN';
 
   // Load font size preference from localStorage on mount
   useEffect(() => {
@@ -65,11 +67,7 @@ export const Navbar: React.FC = () => {
   }, []);
 
   // Calculate notifications
-  const pendingDarsCount = dars.filter(d =>
-    isDcc
-      ? d.status === 'PENDING_REVIEW' || d.status === 'UNDER_REVIEW'
-      : d.requestDept === currentUser.currentDept && (d.status === 'PENDING_REVIEW' || d.status === 'UNDER_REVIEW')
-  ).length;
+  const pendingDarsCount = dars.filter(d => (isDcc || d.requestDept === currentUser.currentDept) && needsDccReview(d)).length;
 
   const pendingReRequestsCount = reRequests.filter(r => r.status === 'PENDING').length;
 
@@ -233,6 +231,8 @@ export const Navbar: React.FC = () => {
             {/* 3. Right: User Profile & Account Menu Dropdown */}
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
               
+              {isDcc && !currentUser.mustChangePassword && currentUser.allowedViews.includes('dar') &&
+                <DccDarInbox key={currentUser.uid} />}
               {/* Account Dropdown Pill */}
               <div className="relative" ref={userMenuRef}>
                 <button

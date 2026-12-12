@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { darReviewQueue } from '../utils/darInbox';
 import { useDcs } from '../context/DcsContext';
 import { getDepartmentReceiptState, hasDistributionAllocation, isPendingDepartmentReceipt } from '../utils/distributionAccess';
 import {
@@ -27,7 +28,7 @@ export const Dashboard: React.FC = () => {
   const {
     currentUser,
     documents,
-    dars,
+    dars, darSync, openDarReview,
     distributions,
     auditLogs,
     reRequests,
@@ -40,12 +41,13 @@ export const Dashboard: React.FC = () => {
 
   const [cleaningDistributionId, setCleaningDistributionId] = useState<string | null>(null);
 
-  const isDcc = currentUser.currentDept === 'DCC';
+  const isDcc = currentUser.userRole === 'DCC_ADMIN';
 
   // Metrics calculation
   const totalDocs = documents.length;
   const activeDocs = documents.filter(d => d.status === 'ACTIVE').length;
-  const pendingDars = dars.filter(d => d.status === 'PENDING_REVIEW' || d.status === 'UNDER_REVIEW').length;
+  const reviewQueue = darReviewQueue(dars);
+  const pendingDars = reviewQueue.length;
   const activeDistributions = distributions.filter(d => d.status === 'IN_PROGRESS').length;
   const pendingReRequests = reRequests.filter(r => r.status === 'PENDING').length;
   const currentDate = new Date().toISOString().slice(0, 10);
@@ -372,7 +374,7 @@ export const Dashboard: React.FC = () => {
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-amber-600" />
                 <h2 className="font-bold text-base sm:text-lg text-slate-900">
-                  {isDcc ? 'รายการ DAR รอดำเนินการ / อนุมัติ' : `ใบคำขอ DAR ของฝ่าย ${currentUser.currentDept}`}
+                  {isDcc ? 'คำขอ DAR รอตรวจและกำลังตรวจ' : `ใบคำขอ DAR ของฝ่าย ${currentUser.currentDept}`}
                 </h2>
               </div>
               <button
@@ -384,7 +386,7 @@ export const Dashboard: React.FC = () => {
             </div>
 
             <div className="space-y-3.5">
-              {(isDcc ? dars : deptDars).slice(0, 3).map(dar => (
+              {(isDcc ? reviewQueue : deptDars).slice(0, 3).map(dar => (
                 <div
                   key={dar.id}
                   className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 flex items-center justify-between gap-3.5 text-sm"
@@ -397,7 +399,7 @@ export const Dashboard: React.FC = () => {
                     </div>
                     <p className="font-semibold text-slate-800">{dar.docNameTh}</p>
                     <span className="text-xs text-slate-500 block">
-                      ขอโดย {dar.requesterName || `ฝ่าย ${dar.requestDept}`} • {new Date(dar.createdAt).toLocaleDateString('th-TH')}
+                      ขอโดย {isDcc ? dar.requestDept : dar.requesterName || `ฝ่าย ${dar.requestDept}`} • {new Date(dar.createdAt).toLocaleDateString('th-TH')}
                     </span>
                   </div>
 
@@ -409,10 +411,10 @@ export const Dashboard: React.FC = () => {
                           ? 'bg-amber-100 text-amber-800'
                           : 'bg-blue-100 text-blue-800'
                     }`}>
-                      {dar.status === 'REGISTERED' ? '⭐ ขึ้นทะเบียนแล้ว' : dar.status === 'PENDING_REVIEW' ? '⏳ รอ DCC ตรวจ' : '🔍 อนุมัติ'}
+                      {dar.status === 'REGISTERED' ? '⭐ ขึ้นทะเบียนแล้ว' : dar.status === 'PENDING_REVIEW' ? '⏳ รอ DCC ตรวจ' : dar.status === 'UNDER_REVIEW' ? 'กำลังตรวจ' : dar.status === 'REJECTED' ? 'ไม่อนุมัติ' : 'อนุมัติแล้ว'}
                     </span>
                     <button
-                      onClick={() => setActiveView('dar')}
+                      onClick={() => isDcc ? openDarReview(dar.id) : setActiveView('dar')}
                       className="text-xs text-indigo-600 hover:underline font-bold"
                     >
                       เปิดดู DAR ➔
@@ -421,17 +423,17 @@ export const Dashboard: React.FC = () => {
                 </div>
               ))}
 
-              {(isDcc ? dars : deptDars).length === 0 && (
+              {(isDcc ? reviewQueue : deptDars).length === 0 && (
                 <div className="text-center py-8 bg-slate-50 rounded-2xl border border-dashed border-slate-200 space-y-2">
                   <FileText className="w-8 h-8 text-slate-400 mx-auto" />
-                  <p className="text-sm text-slate-600 font-medium">ยังไม่มีคำขอดำเนินการเอกสาร (DAR) ในระบบ</p>
-                  <button
+                  <p className="text-sm text-slate-600 font-medium">{isDcc ? (darSync === 'error' ? 'เชื่อมต่อรายการ DAR ไม่สำเร็จ กรุณาลองใหม่ที่กระดิ่ง' : darSync !== 'ready' ? 'กำลังตรวจสอบคำขอ DAR…' : 'ไม่มีคำขอ DAR รอตรวจ') : 'ยังไม่มีคำขอดำเนินการเอกสาร (DAR) ในระบบ'}</p>
+                  {!isDcc && <button
                     type="button"
                     onClick={() => setActiveView('dar')}
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
                   >
                     + สร้างคำขอ DAR แรกของคุณ
-                  </button>
+                  </button>}
                 </div>
               )}
             </div>

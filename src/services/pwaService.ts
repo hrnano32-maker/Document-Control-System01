@@ -26,6 +26,10 @@ export const initializePwa = () => {
       window.dispatchEvent(new Event('dcs:dar-notification'));
       return;
     }
+    if (target.searchParams.get('view') === 'dar') {
+      window.dispatchEvent(new CustomEvent('dcs:open-dar', { detail: target.searchParams.get('darId') }));
+      return;
+    }
     window.location.assign(target.href);
   });
   serviceWorkerPromise = navigator.serviceWorker.register(serviceWorkerUrl.pathname, { scope: serviceWorkerScope });
@@ -82,3 +86,22 @@ export const isStandaloneApp = () => window.matchMedia('(display-mode: standalon
   || Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
 
 export const isIosDevice = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
+
+// The live DAR subscription is the source of truth. Never request permission
+// in response to a snapshot, or let a desktop failure interrupt the inbox.
+export async function notifyBackgroundDar(darId: string, count: number) {
+  if (document.visibilityState !== 'hidden' || typeof Notification === 'undefined'
+      || Notification.permission !== 'granted' || !serviceWorkerPromise) return;
+  try {
+    const registration = await serviceWorkerPromise;
+    if (!registration.active || document.visibilityState !== 'hidden') return;
+    const target = new URL('./', document.baseURI);
+    target.searchParams.set('view', 'dar');
+    if (count === 1) target.searchParams.set('darId', darId);
+    await registration.showNotification('DCS • มีคำขอ DAR ใหม่', {
+      body: count === 1 ? `${darId} รอ DCC ตรวจสอบ` : `มีคำขอใหม่ ${count} ใบ รอ DCC ตรวจสอบ`,
+      icon: new URL('dcs-app-icon.svg', document.baseURI).href,
+      tag: 'dcc-dar-' + darId, data: { url: target.href },
+    });
+  } catch { /* Permission may have been revoked while the app was hidden. */ }
+}

@@ -73,9 +73,15 @@ export const subscribeAudit = (callback: (rows: AuditTrailRow[]) => void) =>
     callback(snap.docs.map(item => readAuditEntry(item.id, item.data())));
   });
 
-export const subscribeDars = (user: CurrentUserSession, callback: (rows: DarRecord[]) => void) => {
+export const subscribeDars = (
+  user: CurrentUserSession, callback: (rows: DarRecord[], fromCache: boolean) => void, onError: (error: Error) => void,
+) => {
   const constraints = user.userRole === 'DCC_ADMIN' ? [orderBy('createdAt', 'desc')] : [where('requestDept', '==', user.currentDept), orderBy('createdAt', 'desc')];
-  return onSnapshot(query(collection(db, 'dcs_dars'), ...constraints), snap => callback(snap.docs.map(item => normalizeDarQaQc(item.data() as DarRecord)).filter(item => user.userRole === 'DCC_ADMIN' || item.status !== 'CANCELLED')));
+  return onSnapshot(query(collection(db, 'dcs_dars'), ...constraints), { includeMetadataChanges: true }, snap => {
+    const rows = snap.docs.map(item => normalizeDarQaQc({ ...item.data(), id: item.id } as DarRecord))
+      .filter(item => user.userRole === 'DCC_ADMIN' || item.status !== 'CANCELLED');
+    callback(rows, snap.metadata.fromCache || snap.metadata.hasPendingWrites);
+  }, onError);
 };
 
 const isLegacyQaQc = (value: unknown) => ['QA', 'QC', 'QA/QC'].includes(String(value));

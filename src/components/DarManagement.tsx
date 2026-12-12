@@ -55,7 +55,7 @@ import { getDarMasterRows } from '../utils/darMasterRegistration';
 export const DarManagement: React.FC = () => {
   const {
     documents, masterListDocuments,
-    dars,
+    dars, darSync, requestedDarId, clearRequestedDar,
     currentUser,
     createDar,
     reviewDar,
@@ -221,6 +221,14 @@ export const DarManagement: React.FC = () => {
   const [reviewRemarks, setReviewRemarks] = useState('');
 
   const isDcc = currentUser.userRole === 'DCC_ADMIN';
+  useEffect(() => {
+    if (!isDcc || !requestedDarId || darSync !== 'ready') return;
+    const target = dars.find(row => row.id === requestedDarId);
+    clearRequestedDar();
+    if (!target || isCreateModalOpen || selectedDarForReview || editingDar) return;
+    setSelectedDarForReview(target);
+    setReviewRemarks(target.dccRemarks || '');
+  }, [requestedDarId, darSync, dars, isDcc, isCreateModalOpen, selectedDarForReview, editingDar, clearRequestedDar]);
   const isDccOnlyRecipient = (dept: Department) => dept === 'QMR' || dept === 'Customer Rep';
 
   const handleDownloadDarDraft = async (dar: DarRecord, index?: number, group: 'new' | 'previous' = 'new') => {
