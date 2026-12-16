@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useDcs } from '../context/DcsContext';
 import { downloadDarAttachmentFromServer, saveDarOriginal, retryDarReceipts, validateDarEffectiveDates, correctDarRecord, checkDarIdentityForAction } from '../services/dcsRepository';
 import { darOriginalState } from '../utils/darOriginal';
+import { DarBatchDownload } from './DarBatchDownload';
 import {
   DarRecord,
   DarAdditionalDocument,
@@ -270,8 +271,12 @@ export const DarManagement: React.FC = () => {
 
   const renderDarAttachments = (opened: DarRecord) => {
     const dar = dars.find(item => item.id === opened.id) || opened;
+    const original = originalState(dar);
     return <div className="space-y-2" data-dar-attachments={dar.id}>
-    <h4 className="text-sm font-bold text-indigo-950">ไฟล์แนบ {getDarAttachments(dar).length} ไฟล์</h4>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h4 className="text-sm font-bold text-indigo-950">ไฟล์แนบ {original.total} ไฟล์</h4>
+      {isDcc && original.total > 1 && <DarBatchDownload dar={dar} state={original} busy={downloadingDarId !== null} />}
+    </div>
     {isDcc && getDarAttachments(dar).length > 0 && <p className="text-sm text-slate-700">บันทึกต้นฉบับได้ครั้งเดียวต่อไฟล์ เมื่อยืนยันไฟล์ในเครื่องแล้ว ระบบจะลบไฟล์แนบฉบับใหม่ออกจาก DAR ทันที</p>}
     {getDarAttachments(dar).map((file, index) => {
       const state = originalState(dar, index);
@@ -669,10 +674,12 @@ export const DarManagement: React.FC = () => {
                     {(isDcc || dar.originalDownloads) && <div className="whitespace-normal text-[13px] font-semibold text-slate-700">{original.label}</div>}
                   </td>
                   <td className="px-3 py-1.5 align-middle">
-                    <div className="flex items-center gap-1 whitespace-nowrap [&>button]:inline-flex [&>button]:h-[30px] [&>button]:min-w-[30px] [&>button]:shrink-0 [&>button]:items-center [&>button]:justify-center [&>button]:rounded-md [&>button]:border [&>button]:disabled:cursor-not-allowed [&>button]:disabled:opacity-50 [&_svg]:h-4 [&_svg]:w-4">
-                      <button type="button" title={original.disabled ? original.label : isDcc ? 'บันทึกต้นฉบับลงเครื่องและลบไฟล์แนบ DAR' : 'ดาวน์โหลดไฟล์แนบ'} aria-label={`ดาวน์โหลด ${dar.id}`} onClick={() => handleDownloadDarDraft(dar)} disabled={downloadingDarId !== null || original.disabled} className="border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100">
+                    <div className="flex flex-wrap items-center gap-1 whitespace-nowrap [&>button]:inline-flex [&>button]:h-[30px] [&>button]:min-w-[30px] [&>button]:shrink-0 [&>button]:items-center [&>button]:justify-center [&>button]:rounded-md [&>button]:border [&>button]:disabled:cursor-not-allowed [&>button]:disabled:opacity-50 [&_svg]:h-4 [&_svg]:w-4">
+                      {isDcc && original.total > 1
+                        ? <DarBatchDownload dar={dar} state={original} busy={downloadingDarId !== null} compact />
+                        : <button type="button" title={original.disabled ? original.label : isDcc ? 'บันทึกต้นฉบับลงเครื่องและลบไฟล์แนบ DAR' : 'ดาวน์โหลดไฟล์แนบ'} aria-label={`ดาวน์โหลด ${dar.id}`} onClick={() => handleDownloadDarDraft(dar)} disabled={downloadingDarId !== null || original.disabled} className="border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100">
                         {downloadingDarId === dar.id ? <RefreshCw className="animate-spin" /> : <Download />}
-                      </button>
+                      </button>}
                       <button type="button" disabled={original.unavailable} title="เปิดดูเอกสาร" aria-label={`เปิดดู ${dar.id}`} onClick={() => openDarAttachment(dar)} className="border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"><Eye /></button>
                       <button type="button" title="พิมพ์ A4" aria-label={`พิมพ์ ${dar.id}`} onClick={() => setSelectedDarForPrint(dar)} className="border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"><Printer /></button>
                       <button type="button" title="รายละเอียด / พิจารณา" aria-label={`รายละเอียด / พิจารณา ${dar.id}`} onClick={() => { setSelectedDarForReview(dar); setReviewRemarks(dar.dccRemarks || ''); }} className="border-slate-900 bg-slate-900 text-white hover:bg-slate-800"><FileText /></button>

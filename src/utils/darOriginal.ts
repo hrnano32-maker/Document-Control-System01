@@ -16,7 +16,29 @@ export function darOriginalState(dar: DarRecord, distributions: DistributionReco
     : !ready ? (dar.status === 'REGISTERED' ? 'เปิดดูได้ · รอเตรียมชุดแจกจ่าย' : 'เปิดดูได้ · ยังไม่ขึ้นทะเบียน')
     : index === undefined && saved ? `ดาวน์โหลดแล้ว ${saved}/${files.length}${pending ? ' · รอลบออนไลน์' : ''}`
     : 'ยังไม่ได้ดาวน์โหลด';
-  return { disabled: unavailable || !ready, unavailable, label, receipt };
+  return { disabled: unavailable || !ready, unavailable, label, receipt, total: files.length, remaining: files.length - saved };
+}
+
+export function originalFileName(darId: string, index: number, name: string) {
+  const clean = (text: string) => text.replace(/[\u0000-\u001f\\/:*?"<>|]/g, '_');
+  const stem = clean(name).replace(/\.pdf$/i, '').trim() || 'document';
+  // Keep the original index even when a subsequent retry skips earlier files.
+  return `${clean(darId)}-${String(index + 1).padStart(2, '0')}-${Array.from(stem).slice(0, 140).join('')}.pdf`;
+}
+
+export async function pickOriginalDirectory(): Promise<FileSystemDirectoryHandle | null> {
+  const browser = window as Window & {
+    showDirectoryPicker?: (options: { id: string; mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+  };
+  if (!browser.showDirectoryPicker || !crypto.subtle) {
+    throw new Error('กรุณาเปิดด้วย Chrome หรือ Edge บนคอมพิวเตอร์เพื่อเลือกโฟลเดอร์บันทึกทั้งชุด');
+  }
+  try {
+    return await browser.showDirectoryPicker({ id: 'dcc-dar', mode: 'readwrite' });
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError') return null;
+    throw new Error('เลือกโฟลเดอร์ไม่ได้ กรุณาเลือกโฟลเดอร์ที่อนุญาตให้บันทึกไฟล์ได้');
+  }
 }
 
 type SavePicker = (options: {

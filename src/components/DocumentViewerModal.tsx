@@ -29,6 +29,7 @@ import confetti from 'canvas-confetti';
 import { saveDownloadedBlob } from '../utils/darAttachments';
 import { getStorageFileUrl, downloadDarAttachmentFromServer, saveDarOriginal } from '../services/dcsRepository';
 import { darOriginalState } from '../utils/darOriginal';
+import { DarBatchDownload } from './DarBatchDownload';
 
 export const DocumentViewerModal: React.FC = () => {
   const {
@@ -325,8 +326,9 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
           </div>
         </div>
 
-        {original && (isDcc || saved) && <div role="status" className="bg-indigo-50 px-5 py-2 text-sm font-semibold text-indigo-950">
-          {original.label}{!original.disabled && ' · บันทึกลงเครื่องได้ครั้งเดียว ระบบจะลบไฟล์แนบ DAR หลังตรวจสอบไฟล์ในเครื่อง'}
+        {original && (isDcc || saved) && <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50 px-5 py-2 text-sm font-semibold text-indigo-950">
+          <span role="status">{original.label}{!original.disabled && ' · บันทึกลงเครื่องได้ครั้งเดียว ระบบจะลบไฟล์แนบ DAR หลังตรวจสอบไฟล์ในเครื่อง'}</span>
+          {isDcc && dar && original.total > 1 && <DarBatchDownload dar={dar} state={darOriginalState(dar, distributions, true)} busy={fileLoading} />}
         </div>}
         {fileError && <div role="alert" className="bg-rose-50 border border-rose-300 rounded-xl p-4 text-rose-800 font-bold">{fileError}</div>}
         {/* Content Area */}

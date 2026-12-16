@@ -28,7 +28,7 @@ import { findConflictingCopyRequest } from '../utils/copyRequests';
 import { getMasterRevisionHistory, revisionKey } from '../utils/masterRevisions';
 
 import { MAX_DAR_PDFS, formatPdfSize, validateDarPdf, getDarAttachments } from '../utils/darAttachments';
-import { pickOriginal, writeAndVerify } from '../utils/darOriginal';
+import { originalFileName, pickOriginal, pickOriginalDirectory, writeAndVerify } from '../utils/darOriginal';
 import { assertExistingDarMaster, identityWarnings, numberText, type DarIdentity } from '../utils/darIdentity';
 import { getDarMasterRows, masterDocumentKey, planDarMasterRegistration } from '../utils/darMasterRegistration';
 import { validateAdditionalCurrentRevisions } from '../utils/darRevisionDisplay';
@@ -1149,21 +1149,32 @@ export async function retryDarReceipts(uid: string) {
   }
 }
 
-export async function saveDarOriginal(darId: string, index: number, name: string) {
+export function saveDarOriginal(darId: string, index: number, name: string) {
+  return saveOneOriginal(darId, index, name);
+}
+
+// Both entry points use the same reservation and verified receipt protocol.
+async function saveOneOriginal(darId: string, index: number, name: string, folder?: FileSystemDirectoryHandle) {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('กรุณาเข้าสู่ระบบใหม่');
   const key = receiptKey(uid, darId, index);
   let pending: string | null = null;
   try { pending = localStorage.getItem(key); } catch { /* private browsing */ }
   if (pending) return confirmOriginal(key, JSON.parse(pending));
-  if (!window.confirm(`บันทึก ${name} ลงเครื่องได้ครั้งเดียว\nหลังตรวจสอบไฟล์แล้ว ระบบจะลบไฟล์แนบนี้ออกจาก DAR ทันที กรุณาเลือกที่เก็บที่ปลอดภัย`)) return;
-  const handle = await pickOriginal(`${darId}-${String(index + 1).padStart(2, '0')}-${name}`);
-  if (!handle) return;
+  const fileName = originalFileName(darId, index, name);
+  let handle: FileSystemFileHandle | null = null;
+  if (!folder) {
+    if (!window.confirm(`บันทึก ${name} ลงเครื่องได้ครั้งเดียว\nหลังตรวจสอบไฟล์แล้ว ระบบจะลบไฟล์แนบนี้ออกจาก DAR ทันที กรุณาเลือกที่เก็บที่ปลอดภัย`)) return;
+    handle = await pickOriginal(fileName);
+    if (!handle) return;
+  }
   const transfer = { darId, index, transferId: crypto.randomUUID() };
   let digest: string;
   try {
     const blob = await downloadDarAttachmentFromServer(darId, index, 'new', 'save', transfer.transferId);
-    digest = await writeAndVerify(handle, blob);
+    if (auth.currentUser?.uid !== uid) throw new Error('บัญชีผู้ใช้เปลี่ยนไป กรุณาเข้าสู่ระบบใหม่');
+    const target = folder ? await folder.getFileHandle(fileName, { create: true }) : handle!;
+    digest = await writeAndVerify(target, blob);
   } catch (error) {
     await finishDarOriginal({ ...transfer, cancel: true }).catch(() => undefined);
     throw error;
@@ -1174,6 +1185,49 @@ export async function saveDarOriginal(darId: string, index: number, name: string
   catch {
     throw new Error('บันทึกลงเครื่องแล้ว แต่ยังยืนยันกับเซิร์ฟเวอร์ไม่ได้ โปรดเก็บไฟล์ไว้และเปิดหน้า DAR อีกครั้งเมื่อเชื่อมต่อได้');
   }
+}
+
+export type DarBatchProgress = {
+  total: number;
+  saved: number;
+  pendingCleanup: number;
+  failed: { index: number; name: string; message: string }[];
+};
+
+export async function saveAllDarOriginals(dar: DarRecord, onProgress: (progress: DarBatchProgress) => void) {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('กรุณาเข้าสู่ระบบใหม่');
+  const queue = getDarAttachments(dar)
+    .map((file, index) => ({ index, name: file.name }))
+    .filter(({ index }) => !dar.originalDownloads?.[index]);
+  if (!queue.length) return;
+  // Open the directory picker while the user's click is still active.
+  const folder = await pickOriginalDirectory();
+  if (!folder || !window.confirm(
+    `บันทึกต้นฉบับ ${dar.id} จำนวน ${queue.length} ไฟล์ ลงในโฟลเดอร์ “${folder.name}”\nระบบจะลบไฟล์แนบออกจาก DAR ทีละไฟล์ทันทีที่ตรวจสอบสำเนาในเครื่องผ่าน ยืนยันบันทึกทั้งชุดหรือไม่?`,
+  )) return;
+
+  const result: DarBatchProgress = { total: queue.length, saved: 0, pendingCleanup: 0, failed: [] };
+  const report = () => onProgress({ ...result, failed: [...result.failed] });
+  report();
+  async function worker() {
+    while (queue.length) {
+      const { index, name } = queue.shift()!;
+      try {
+        if (auth.currentUser?.uid !== uid) throw new Error('บัญชีผู้ใช้เปลี่ยนไป กรุณาเข้าสู่ระบบใหม่');
+        const status = await saveOneOriginal(dar.id, index, name, folder!);
+        if (status !== 'DELETED' && status !== 'PURGE_PENDING') throw new Error('ยังไม่ได้ยืนยันการบันทึก');
+        result.saved++;
+        if (status === 'PURGE_PENDING') result.pendingCleanup++;
+      } catch (error) {
+        result.failed.push({ index, name, message: error instanceof Error ? error.message : 'บันทึกไฟล์ไม่สำเร็จ' });
+      }
+      report();
+    }
+  }
+  // Bound memory when a DAR has 20 PDFs of up to 25 MB each.
+  await Promise.all(Array.from({ length: Math.min(3, result.total) }, worker));
+  return result;
 }
 
 export const subscribeDocumentReturns = (user: CurrentUserSession, callback: (rows: DocumentReturnRequest[], fromCache: boolean) => void, onError: (error: Error) => void) => {
