@@ -27,7 +27,8 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { saveDownloadedBlob } from '../utils/darAttachments';
-import { getStorageFileUrl, downloadDarAttachmentFromServer } from '../services/dcsRepository';
+import { getStorageFileUrl, downloadDarAttachmentFromServer, saveDarOriginal } from '../services/dcsRepository';
+import { darOriginalState } from '../utils/darOriginal';
 
 export const DocumentViewerModal: React.FC = () => {
   const {
@@ -35,6 +36,7 @@ export const DocumentViewerModal: React.FC = () => {
     setSelectedDocumentForView,
     updateDriveLink,
     currentUser,
+    dars, distributions,
   } = useDcs();
 
   const [zoomLevel, setZoomLevel] = useState(100);
@@ -43,6 +45,12 @@ export const DocumentViewerModal: React.FC = () => {
   const [resolvedFileUrl, setResolvedFileUrl] = useState('');
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState('');
+  const isDcc = currentUser.userRole === 'DCC_ADMIN';
+  const isOriginal = !!selectedDocumentForView?.darId && selectedDocumentForView.darAttachmentGroup !== 'previous';
+  const dar = isOriginal ? dars.find(row => row.id === selectedDocumentForView?.darId) : undefined;
+  const original = dar ? darOriginalState(dar, distributions, isDcc, selectedDocumentForView?.darAttachmentIndex ?? 0) : null;
+  const saved = !!original?.receipt;
+  const downloadDisabled = fileLoading || (isOriginal && (!original || original.disabled));
 
   useEffect(() => {
     if (selectedDocumentForView) {
@@ -55,10 +63,11 @@ export const DocumentViewerModal: React.FC = () => {
   useEffect(() => {
     setResolvedFileUrl('');
     setFileError('');
-    if (selectedDocumentForView?.darAttachmentGroup === 'previous' && selectedDocumentForView.darId) {
+    if (saved) { setFileLoading(false); return; }
+    if (selectedDocumentForView?.darId) {
       let disposed = false, objectUrl = '';
       setFileLoading(true);
-      void downloadDarAttachmentFromServer(selectedDocumentForView.darId, selectedDocumentForView.darAttachmentIndex ?? 0, 'previous').then(blob => {
+      void downloadDarAttachmentFromServer(selectedDocumentForView.darId, selectedDocumentForView.darAttachmentIndex ?? 0, selectedDocumentForView.darAttachmentGroup, 'preview').then(blob => {
         if (disposed) return;
         objectUrl = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' })); setResolvedFileUrl(objectUrl);
       }).catch(error => { if (!disposed) setFileError(error.message); }).finally(() => { if (!disposed) setFileLoading(false); });
@@ -71,12 +80,12 @@ export const DocumentViewerModal: React.FC = () => {
         .catch(() => setFileError('ไม่สามารถเปิดไฟล์แนบได้ กรุณาตรวจสอบสิทธิ์ Storage หรือดาวน์โหลดไฟล์แทน'))
         .finally(() => setFileLoading(false));
     }
-  }, [selectedDocumentForView?.fileStoragePath]);
+  }, [selectedDocumentForView?.fileStoragePath, selectedDocumentForView?.darId, saved]);
 
   if (!selectedDocumentForView) return null;
 
   const doc = selectedDocumentForView;
-  const fileSource = resolvedFileUrl || doc.fileDataUrl || '';
+  const fileSource = saved ? '' : resolvedFileUrl || doc.fileDataUrl || '';
 
   const fileExt = (doc.fileName || '').split('.').pop()?.toLowerCase() || '';
   const isPdf = fileExt === 'pdf' || (doc.fileType && doc.fileType.includes('pdf'));
@@ -89,10 +98,13 @@ export const DocumentViewerModal: React.FC = () => {
   };
 
   const handleDownload = async () => {
+    if (downloadDisabled) return;
     if (doc.darId) {
-      if (fileLoading) return;
       setFileLoading(true); setFileError('');
-      try { saveDownloadedBlob(await downloadDarAttachmentFromServer(doc.darId, doc.darAttachmentIndex ?? 0, doc.darAttachmentGroup), doc.fileName || 'document.pdf'); }
+      try {
+        if (isOriginal && isDcc) await saveDarOriginal(doc.darId, doc.darAttachmentIndex ?? 0, doc.fileName || 'document.pdf');
+        else saveDownloadedBlob(await downloadDarAttachmentFromServer(doc.darId, doc.darAttachmentIndex ?? 0, doc.darAttachmentGroup), doc.fileName || 'document.pdf');
+      }
       catch (error) { setFileError(error instanceof Error ? error.message : 'ดาวน์โหลดไฟล์แนบ DAR ไม่สำเร็จ'); }
       finally { setFileLoading(false); }
       return;
@@ -240,8 +252,8 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
 
           <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={handleDownload}
-              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs cursor-pointer"
+              onClick={handleDownload} disabled={downloadDisabled}
+              className="disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs cursor-pointer"
               title="ดาวน์โหลดไฟล์ลงเครื่อง"
             >
               <Download className="w-3.5 h-3.5" />
@@ -304,8 +316,8 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={handleDownload}
-              className="px-3 py-1 bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              onClick={handleDownload} disabled={downloadDisabled}
+              className="disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1 bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-indigo-600" />
               ดาวน์โหลดเอกสารฉบับนี้
@@ -313,6 +325,10 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
           </div>
         </div>
 
+        {original && (isDcc || saved) && <div role="status" className="bg-indigo-50 px-5 py-2 text-sm font-semibold text-indigo-950">
+          {original.label}{!original.disabled && ' · บันทึกลงเครื่องได้ครั้งเดียว ระบบจะลบไฟล์แนบ DAR หลังตรวจสอบไฟล์ในเครื่อง'}
+        </div>}
+        {fileError && <div role="alert" className="bg-rose-50 border border-rose-300 rounded-xl p-4 text-rose-800 font-bold">{fileError}</div>}
         {/* Content Area */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-100/60">
           
@@ -320,7 +336,6 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
           {activeTab === 'preview' && (
             <div className="space-y-4">
               {fileLoading && <div className="bg-white border border-slate-200 rounded-xl p-8 text-center font-bold text-slate-500">กำลังโหลดไฟล์แนบจริง...</div>}
-              {fileError && <div className="bg-rose-50 border border-rose-300 rounded-xl p-4 text-rose-800 font-bold">{fileError}</div>}
               
               {/* If uploaded attachment exists (PDF, Image, Office Doc) */}
               {fileSource && (
@@ -341,7 +356,7 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
                     </div>
 
                     <div className="flex items-center gap-2">
-                      {isPdf && (
+                      {isPdf && !(isDcc && isOriginal) && (
                         <button
                           type="button"
                           onClick={handleOpenInNewTab}
@@ -353,8 +368,8 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
                       )}
                       <button
                         type="button"
-                        onClick={handleDownload}
-                        className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg font-bold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+                        onClick={handleDownload} disabled={downloadDisabled}
+                        className="disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg font-bold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
                       >
                         <Download className="w-3.5 h-3.5 text-slate-600" />
                         ดาวน์โหลดไฟล์แนบ
@@ -408,9 +423,9 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
                   {isPdf && (
                     <>
                     <div className="w-full h-[62vh] min-h-[520px] rounded-xl overflow-hidden border border-slate-300 bg-slate-200">
-                      <iframe src={`${fileSource}#toolbar=1&navpanes=0&view=FitH`} title={`ตัวอย่าง ${doc.fileName || 'PDF'}`} className="w-full h-full bg-white" />
+                      <iframe src={`${fileSource}#toolbar=${isOriginal && isDcc ? 0 : 1}&navpanes=0&view=FitH`} title={`ตัวอย่าง ${doc.fileName || 'PDF'}`} className="w-full h-full bg-white" />
                     </div>
-                    <div className="p-3.5 bg-gradient-to-r from-rose-50 to-indigo-50 border border-rose-200/80 rounded-xl flex items-center justify-between gap-3">
+                    {!(isOriginal && isDcc) && <div className="p-3.5 bg-gradient-to-r from-rose-50 to-indigo-50 border border-rose-200/80 rounded-xl flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
                         <div className="w-9 h-9 rounded-lg bg-rose-100 border border-rose-300 text-rose-700 flex items-center justify-center shrink-0">
                           <FileText className="w-5 h-5" />
@@ -430,14 +445,14 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
                         <ExternalLink className="w-3.5 h-3.5" />
                         เปิดอ่านไฟล์ PDF
                       </button>
-                    </div>
+                    </div>}
                     </>
                   )}
                 </div>
               )}
 
               {/* High Fidelity QMS Document Paper Sheet Preview (Always visible so users can read the structured document contents) */}
-              {!fileSource && !fileLoading && <div className="bg-white rounded-xl shadow-md border border-slate-300 p-6 sm:p-8 max-w-4xl mx-auto space-y-6 text-slate-800 print:shadow-none print:border-none">
+              {!fileSource && !fileLoading && !saved && <div className="bg-white rounded-xl shadow-md border border-slate-300 p-6 sm:p-8 max-w-4xl mx-auto space-y-6 text-slate-800 print:shadow-none print:border-none">
                   
                   {/* Document Header Table */}
                   <div className="border-2 border-slate-900 text-xs">
@@ -608,7 +623,7 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
                         {doc.fileName || `${doc.docNo || 'Document'}_Rev${doc.revision || '00'}`}
                       </h4>
                       <p className="text-xs text-slate-500">
-                        {fileSource ? 'ไฟล์แนบถูกจัดเก็บในระบบเรียบร้อยแล้ว พร้อมให้ DCC หรือผู้เกี่ยวข้องดาวน์โหลด' : 'ยังไม่มีไฟล์แนบในระบบ'}
+                        {original && (isDcc || saved) ? original.label : fileSource ? 'ไฟล์แนบถูกจัดเก็บในระบบเรียบร้อยแล้ว พร้อมให้ DCC หรือผู้เกี่ยวข้องดาวน์โหลด' : 'ยังไม่มีไฟล์แนบในระบบ'}
                       </p>
                     </div>
                   </div>
@@ -616,7 +631,7 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
                   <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
                     fileSource ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-800'
                   }`}>
-                    {fileSource ? '✓ มีไฟล์แนบจริง' : 'ไม่มีไฟล์แนบ'}
+                    {saved ? 'ดาวน์โหลดแล้ว' : fileSource ? '✓ มีไฟล์แนบจริง' : 'ไม่มีไฟล์แนบ'}
                   </span>
                 </div>
 
@@ -642,8 +657,8 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
                 <div className="pt-2 flex items-center justify-end">
                   <button
                     type="button"
-                    onClick={handleDownload}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-xs cursor-pointer transition-colors"
+                    onClick={handleDownload} disabled={downloadDisabled}
+                    className="disabled:opacity-50 disabled:cursor-not-allowed px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-xs cursor-pointer transition-colors"
                   >
                     <Download className="w-4 h-4" />
                     ดาวน์โหลดไฟล์นี้
@@ -716,8 +731,8 @@ Google Drive URL: ${doc.driveLink || 'https://drive.google.com/drive/folders/dcc
 
           <div className="flex items-center gap-2">
             <button
-              onClick={handleDownload}
-              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer"
+              onClick={handleDownload} disabled={downloadDisabled}
+              className="disabled:opacity-50 disabled:cursor-not-allowed px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               ดาวน์โหลดไฟล์

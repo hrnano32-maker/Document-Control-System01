@@ -200,6 +200,7 @@ export interface DarRecord {
   linkedPreviousDocuments?: DarDocumentLink[];
 
   // Attached Draft Document / File
+  originalDownloads?: Record<number, { downloadedAt: string; deletedAt?: string }>;
   attachments?: DarAttachment[];
   attachmentFileName?: string;
   attachmentFileSize?: string;
@@ -440,6 +441,7 @@ export type AuditActionType =
   | 'DISTRIBUTION_CANCELLED'
   | 'DISTRIBUTION_DELETED'
   | 'CONTROLLED_COPY_DOWNLOADED'
+  | 'DAR_ORIGINAL_DOWNLOADED'
   | 'SIGNATURE_CAPTURED'
   | 'COPY_RE_REQUESTED'
   | 'RE_REQUEST_APPROVED'

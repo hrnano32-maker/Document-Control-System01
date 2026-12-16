@@ -1,5 +1,7 @@
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const { Readable, Writable } = require('node:stream');
+const { randomUUID, createHash } = require('node:crypto');
+const { createDarOriginalTransfer } = require('./darOriginalTransfer');
 const { PDFDocument, PDFName, PDFString } = require('pdf-lib');
 const helpers = require('./darAttachments');
 const { controlledStamp, CONTROLLED_STAMP_VERSION } = require('./controlledStamp');
@@ -22,36 +24,68 @@ async function setup(count = 2, legacy = false) {
     update: async patch => Object.assign(records.get(name), patch),
     create: async data => { if (records.has(name)) throw Error('already-exists'); records.set(name, data); }, delete: async () => records.delete(name),
   });
-  const db = { collection: name => ({ doc: id => refs(`${name}/${id}`), where: (field, _op, value) => ({ limit: () => ({ get: async () => { const matches = [...records].filter(([key, data]) => key.startsWith(name + '/') && data[field] === value); return { empty: !matches.length, docs: matches.map(([key]) => ({ id: key.split('/').at(-1) })) }; } }) }) }), runTransaction: async cb => cb({ get: ref => ref.get(), set: (ref, data) => records.set(ref.name, data) }) };
-  const bucket = { file: path => ({ path, exists: async () => [files.has(path)], getMetadata: async () => [{ size: files.get(path)?.length, contentType: 'application/pdf' }],
+  const db = { collection: name => ({
+    doc: (id = randomUUID()) => refs(`${name}/${id}`),
+    where: (field, _op, value) => ({
+      limit() { return this; },
+      get: async () => {
+        const matches = [...records].filter(([key, data]) => key.startsWith(name + '/') && data[field] === value);
+        return { empty: !matches.length, docs: matches.map(([key, data]) => ({ id: key.split('/').at(-1), data: () => structuredClone(data) })) };
+      },
+    }),
+  }), runTransaction: async cb => cb({
+    get: ref => ref.get(), set: (ref, data) => records.set(ref.name, data), delete: ref => records.delete(ref.name),
+    update: (ref, data) => {
+      for (const [field, value] of Object.entries(data)) {
+        const parts = field.split('.'), key = parts.pop();
+        const target = parts.reduce((obj, part) => obj[part] ??= {}, records.get(ref.name));
+        target[key] = value;
+      }
+    },
+  }) };
+  const storage = { generation: '101', fail: false, deletes: [] };
+  const bucket = { file: (path, options) => ({ path, exists: async () => [files.has(path)],
+    getMetadata: async () => [{ generation: storage.generation, size: files.get(path)?.length, contentType: 'application/pdf' }],
+    download: async () => { assert.equal(options.generation, storage.generation); return [files.get(path)]; },
     copy: async target => { copied.push(target.path); if (!files.has(path)) throw Error('missing source'); files.set(target.path, files.get(path)); },
-    save: async bytes => files.set(path, Buffer.from(bytes)), delete: async () => files.delete(path),
+    save: async bytes => files.set(path, Buffer.from(bytes)), delete: async () => {
+      storage.deletes.push(path);
+      if (storage.fail) throw Object.assign(Error('retry later'), { code: 503 });
+      if (options && options.preconditionOpts.ifGenerationMatch !== storage.generation) throw Object.assign(Error('changed'), { code: 412 });
+      if (!files.delete(path) && options) throw Object.assign(Error('missing'), { code: 404 });
+    },
     createReadStream: () => Readable.from(files.get(path)),
   }) };
   const context = { ...helpers, exports: {}, REGION: 'test', Buffer, Date, PDFDocument, controlledStamp, CONTROLLED_STAMP_VERSION,
     onCall: (_, cb) => cb, onRequest: (_, cb) => cb, getAuth: () => ({ verifyIdToken: async token => ({ uid: token }) }),
     requireDcc: async req => { if (req.auth?.uid !== 'dcc') throw Error('DCC required'); },
     cleanText: value => String(value || ''), safeSegment: value => String(value).replace(/[^A-Za-z0-9_.-]/g, '_'),
-    getFirestore: () => db, getStorage: () => ({ bucket: () => bucket }), setDownloadCors() {},
+    getFirestore: () => db, getStorage: () => ({ bucket: () => bucket }), setDownloadCors(response) { response.set('Access-Control-Allow-Origin', '*'); },
     loadPdf: async path => PDFDocument.load(files.get(path)), savePdf: async (pdf, path) => bucket.file(path).save(await pdf.save()), notifyDistributionReady: async () => {},
     HttpsError: class extends Error { constructor(code, message) { super(message); this.code = code; } }, console,
   };
   context.revisionWorkflow = { ensureReturnsForDistribution: async () => {}, cancelReturns: async () => {} };
   context.isPreviousPath = require('./darRevisionWorkflow').isPreviousPath;
+  const transfer = context.darOriginalTransfer = createDarOriginalTransfer(context);
   vm.createContext(context);
   for (const [startText, endText] of [['exports.createAutomaticDistributionFromDar =', '\n// Re-issuing'], ['exports.stampControlledCopies =', '\nexports.createAutomaticDistributionFromDar'], ['exports.deleteDarDraft =', '\nasync function requireDcc'], ['exports.downloadDarAttachmentFile =', null]]) {
     const start = source.indexOf(startText), end = endText ? source.indexOf(endText, start) : source.length;
     vm.runInContext(source.slice(start, end), context);
   }
   const invoke = () => context.exports.createAutomaticDistributionFromDar({ auth: { uid: 'dcc' }, data: { darId } });
-  const download = async (uid, index, group = 'new') => {
+  const download = async (uid, index, group = 'new', mode = 'preview', transferId = randomUUID()) => {
     let bytes = Buffer.alloc(0), code = 200, payload; const headers = {};
     const response = new Writable({ write(chunk, _, done) { bytes = Buffer.concat([bytes, chunk]); done(); } });
     response.set = (key, value) => { headers[key] = value; return response; }; response.status = value => { code = value; return response; }; response.json = value => { payload = value; return response; };
-    await context.exports.downloadDarAttachmentFile({ method: 'GET', query: { darId, index: String(index), group }, get: () => 'Bearer ' + uid }, response);
-    return { bytes, code, payload, headers };
+    response.send = buffer => { bytes = buffer; };
+    await context.exports.downloadDarAttachmentFile({ method: 'GET', query: { darId, index: String(index), group, mode }, get: key => key === 'X-DCS-Transfer' ? transferId : 'Bearer ' + uid }, response);
+    return { bytes, code, payload, headers, transferId };
   };
-  return { dar, attachments, records, files, copied, invoke, download, workflow: context.revisionWorkflow, handlers: context.exports };
+  const save = (index = 0) => download('dcc', index, 'new', 'save');
+  const finish = (result, extra = {}, uid = 'dcc') => transfer.finish({ auth: { uid }, data: {
+    darId, index: 0, transferId: result.transferId, digest: createHash('sha256').update(result.bytes).digest('hex'), ...extra,
+  } });
+  return { dar, attachments, records, files, copied, invoke, download, save, finish, transfer, storage, workflow: context.revisionWorkflow, handlers: context.exports };
 }
 test('multiple PDF sources produce one distribution, all stamped department files and all clean originals', async () => {
   const h = await setup(); const result = await h.invoke();
@@ -87,7 +121,7 @@ test('missing, corrupt, non-PDF or foreign-DAR sources fail before publishing an
     assert.equal([...h.records.keys()].filter(key => key.startsWith('dcs_distributions/')).length, 0); assert.equal(h.copied.length, 0);
   }
 });
-test('DCC and requesting department download the selected original bytes; other departments are denied', async () => {
+test('DCC and requesting department can preview the selected original bytes; other departments are denied', async () => {
   const h = await setup();
   for (const uid of ['dcc', 'hr']) for (let index = 0; index < 2; index++) {
     const result = await h.download(uid, index);
@@ -126,4 +160,76 @@ test('recall reconciliation failure cannot invalidate completed PDF distribution
   await h.handlers.stampControlledCopies({auth:{uid:'dcc'},data:{distributionId:result.distributionId}});
   const data=h.records.get('dcs_distributions/'+result.distributionId);
   assert.equal(data.stampStatus,'COMPLETED');assert.equal(data.storageStatus,'AVAILABLE');assert.ok(h.files.has(data.departmentFileLists.HR[0]));
+});
+
+test('only a verified DCC receipt removes its exact attachment, preserving the other files and distribution', async () => {
+  const h = await setup();
+  h.dar.status = 'REJECTED';
+  assert.equal((await h.save()).code, 409);
+  h.dar.status = 'REGISTERED';
+  assert.equal((await h.save()).code, 409);
+  const { distributionId } = await h.invoke();
+  assert.equal((await h.save()).code, 409);
+  await h.handlers.stampControlledCopies({ auth: { uid: 'dcc' }, data: { distributionId } });
+  const path = h.attachments[0].storagePath, keep = [...h.files.keys()].filter(key => key !== path);
+  assert.equal((await h.download('hr', 0, 'new', 'save')).code, 403);
+  assert.equal((await h.download('dcc', 0, 'new', 'download')).code, 409);
+  const result = await h.save();
+  assert.equal(result.code, 200);
+  assert.equal(result.headers['X-DCS-Transfer'], result.transferId);
+  assert.deepEqual(result.bytes, h.files.get(path));
+  assert.equal((await h.save()).code, 409);
+  await assert.rejects(h.finish(result, {}, 'hr'));
+  await assert.rejects(h.finish(result, { index: 1 }));
+  await assert.rejects(h.finish(result, { digest: 'mismatch' }));
+  assert.ok(h.files.has(path)); assert.equal(h.dar.originalDownloads, undefined);
+  assert.equal((await h.finish(result)).status, 'DELETED');
+  assert.ok(h.dar.originalDownloads[0].deletedAt); assert.equal(h.dar.originalDownloads[1], undefined);
+  assert.deepEqual([...h.files.keys()], keep);
+  assert.equal((await h.finish(result)).status, 'DELETED');
+  assert.equal((await h.save()).code, 410);
+  assert.equal((await h.download('hr', 0)).code, 410);
+  assert.equal((await h.download('dcc', 0)).code, 410);
+  assert.equal((await h.save(1)).code, 200);
+  const entries = [...h.records].filter(([key]) => key.startsWith('dcs_audit_logs/'));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0][1].actorUid, 'dcc');
+  assert.equal(entries[0][1].details.fileName, 'same.pdf');
+  assert.equal(entries[0][1].actionType, 'DAR_ORIGINAL_DOWNLOADED');
+});
+
+test('cancel, stale receipt and preview leave the server original intact', async () => {
+  const h = await setup(1, true); h.dar.requestType = 'OBSOLETE';
+  assert.equal((await h.download('dcc', 0)).code, 200);
+  const result = await h.save();
+  assert.equal((await h.finish(result, { cancel: true })).status, 'CANCELLED');
+  assert.equal((await h.save()).code, 200);
+  await assert.rejects(h.finish(result));
+  await h.transfer.retry();
+  assert.equal(h.storage.deletes.length, 0);
+});
+
+test('retry a failed purge without delivering a second time or deleting any replacement', async () => {
+  for (const changed of [false, true]) {
+    const h = await setup(); h.dar.requestType = 'OBSOLETE';
+    const result = await h.save(); h.storage.fail = true;
+    assert.equal((await h.finish(result)).status, 'PURGE_PENDING');
+    assert.ok(h.dar.originalDownloads[0].downloadedAt);
+    assert.equal((await h.save()).code, 410);
+    h.storage.fail = false;
+    if (changed) h.storage.generation = '102';
+    await h.transfer.retry();
+    assert.equal(h.files.has(h.attachments[0].storagePath), changed);
+    assert.equal(!!h.dar.originalDownloads[0].deletedAt, !changed);
+  }
+});
+
+test('previous uploads, unowned objects and cross-DAR paths cannot enter cleanup', async () => {
+  const h = await setup(); h.dar.requestType = 'OBSOLETE'; h.dar.createdByUid = 'hr';
+  for (const path of [`dcs/dar-attachments/hr/${h.dar.id}/previous-upload-01.pdf`,
+    `dcs/dar-attachments/qa/${h.dar.id}/01.pdf`, 'dcs/dar-attachments/hr/another/01.pdf', 'dcs/archive/doc/active/01.pdf']) {
+    h.dar.attachments[0].storagePath = path;
+    assert.ok((await h.save()).code >= 400);
+  }
+  assert.equal(h.storage.deletes.length, 0);
 });

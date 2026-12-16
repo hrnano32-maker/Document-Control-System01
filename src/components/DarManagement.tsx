@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useDcs } from '../context/DcsContext';
-import { downloadDarAttachmentFromServer, validateDarEffectiveDates, correctDarRecord, checkDarIdentityForAction } from '../services/dcsRepository';
+import { downloadDarAttachmentFromServer, saveDarOriginal, retryDarReceipts, validateDarEffectiveDates, correctDarRecord, checkDarIdentityForAction } from '../services/dcsRepository';
+import { darOriginalState } from '../utils/darOriginal';
 import {
   DarRecord,
   DarAdditionalDocument,
@@ -55,7 +56,7 @@ import { getDarMasterRows } from '../utils/darMasterRegistration';
 export const DarManagement: React.FC = () => {
   const {
     documents, masterListDocuments,
-    dars, darSync, requestedDarId, clearRequestedDar,
+    dars, darSync, distributions, requestedDarId, clearRequestedDar,
     currentUser,
     createDar,
     reviewDar,
@@ -222,6 +223,14 @@ export const DarManagement: React.FC = () => {
 
   const isDcc = currentUser.userRole === 'DCC_ADMIN';
   useEffect(() => {
+    if (!isDcc || !currentUser.uid) return;
+    const retry = () => { void retryDarReceipts(currentUser.uid); };
+    retry();
+    window.addEventListener('online', retry);
+    return () => window.removeEventListener('online', retry);
+  }, [isDcc, currentUser.uid]);
+  const originalState = (dar: DarRecord, index?: number) => darOriginalState(dar, distributions, isDcc, index);
+  useEffect(() => {
     if (!isDcc || !requestedDarId || darSync !== 'ready') return;
     const target = dars.find(row => row.id === requestedDarId);
     clearRequestedDar();
@@ -232,18 +241,23 @@ export const DarManagement: React.FC = () => {
   const isDccOnlyRecipient = (dept: Department) => dept === 'QMR' || dept === 'Customer Rep';
 
   const handleDownloadDarDraft = async (dar: DarRecord, index?: number, group: 'new' | 'previous' = 'new') => {
+    if (group === 'new' && originalState(dar, index).disabled) return;
     const files = group === 'previous' ? dar.previousRevision?.attachments || [] : getDarAttachments(dar);
     if (index === undefined && files.length > 1) { setAttachmentDar(dar); return; }
     if (downloadingDarId) return;
     const file = files[index ?? 0];
     if (!file) { alert('DAR นี้ไม่มีไฟล์แนบในระบบ'); return; }
     setDownloadingDarId(dar.id);
-    try { saveDownloadedBlob(await downloadDarAttachmentFromServer(dar.id, index ?? 0, group), file.name); }
+    try {
+      if (isDcc && group === 'new') await saveDarOriginal(dar.id, index ?? 0, file.name);
+      else saveDownloadedBlob(await downloadDarAttachmentFromServer(dar.id, index ?? 0, group), file.name);
+    }
     catch (error) { alert(error instanceof Error ? error.message : 'ดาวน์โหลดไฟล์แนบไม่สำเร็จ'); }
     finally { setDownloadingDarId(null); }
   };
 
   const openDarAttachment = (dar: DarRecord, index?: number, group: 'new' | 'previous' = 'new') => {
+    if (group === 'new' && originalState(dar, index).unavailable) return;
     const files = group === 'previous' ? dar.previousRevision?.attachments || [] : getDarAttachments(dar);
     if (index === undefined && files.length > 1) { setAttachmentDar(dar); return; }
     const file = files[index ?? 0];
@@ -254,15 +268,24 @@ export const DarManagement: React.FC = () => {
       reasonForChange: dar.reasonForChange, changeDetails: dar.changeDetails, isoClause: dar.isoClause });
   };
 
-  const renderDarAttachments = (dar: DarRecord) => <div className="space-y-2" data-dar-attachments={dar.id}>
+  const renderDarAttachments = (opened: DarRecord) => {
+    const dar = dars.find(item => item.id === opened.id) || opened;
+    return <div className="space-y-2" data-dar-attachments={dar.id}>
     <h4 className="text-sm font-bold text-indigo-950">ไฟล์แนบ {getDarAttachments(dar).length} ไฟล์</h4>
-    {getDarAttachments(dar).map((file, index) => <div key={file.storagePath} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-sm">
-      <div className="min-w-0 flex-1"><p className="break-all font-semibold">{index + 1}. {file.name}</p><p className="text-slate-600">{file.size}</p></div>
-      <div className="flex shrink-0 gap-2">
-        <button type="button" onClick={() => openDarAttachment(dar, index)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-800">เปิดดู</button>
-        <button type="button" disabled={downloadingDarId !== null} onClick={() => handleDownloadDarDraft(dar, index)} className="rounded-lg bg-indigo-600 px-3 py-2 font-semibold text-white disabled:opacity-50">{downloadingDarId === dar.id ? 'กำลังดาวน์โหลด...' : 'ดาวน์โหลด'}</button>
+    {isDcc && getDarAttachments(dar).length > 0 && <p className="text-sm text-slate-700">บันทึกต้นฉบับได้ครั้งเดียวต่อไฟล์ เมื่อยืนยันไฟล์ในเครื่องแล้ว ระบบจะลบไฟล์แนบฉบับใหม่ออกจาก DAR ทันที</p>}
+    {getDarAttachments(dar).map((file, index) => {
+      const state = originalState(dar, index);
+      return <div key={file.storagePath} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-sm">
+      <div className="min-w-0 flex-1"><p className="break-all font-semibold">{index + 1}. {file.name}</p><p className="text-slate-600">{file.size}</p>
+        {(isDcc || state.receipt) && <p role="status" className={state.receipt?.deletedAt ? 'text-emerald-800' : 'text-slate-700'}>
+          {state.label}{state.receipt && ` · ${new Date(state.receipt.downloadedAt).toLocaleString('th-TH')}`}
+        </p>}
       </div>
-    </div>)}
+      <div className="flex shrink-0 gap-2">
+        <button type="button" disabled={state.unavailable} onClick={() => openDarAttachment(dar, index)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-800 disabled:cursor-not-allowed disabled:opacity-50">เปิดดู</button>
+        <button type="button" disabled={downloadingDarId !== null || state.disabled} onClick={() => handleDownloadDarDraft(dar, index)} className="rounded-lg bg-indigo-600 px-3 py-2 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">{state.receipt ? 'ดาวน์โหลดแล้ว' : isDcc ? 'บันทึกต้นฉบับ' : 'ดาวน์โหลด'}</button>
+      </div>
+    </div>; })}
     {dar.previousRevision && <div className="mt-4 space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm" data-previous-pdfs>
       <h4 className="font-bold text-amber-950">ฉบับเดิมสำหรับคืน/เลิกใช้ — Rev.{dar.previousRevision.revision}</h4>
       <p>เก็บไว้เพื่อตรวจสอบประวัติ ไม่ใช่ไฟล์สำหรับแจกจ่ายฉบับใหม่</p>
@@ -274,6 +297,7 @@ export const DarManagement: React.FC = () => {
     </div>}
     {!getDarAttachments(dar).length && <p className="text-sm text-slate-600">ไม่มีไฟล์แนบในระบบ</p>}
   </div>;
+  };
 
   // Real-time Revision Sequence Analysis
   const revAnalysis = analyzeRevisionSequence(
@@ -608,7 +632,9 @@ export const DarManagement: React.FC = () => {
             <tbody className="divide-y divide-slate-100">
               {pagedDars.length === 0 ? (
                 <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-500">ไม่พบรายการ DAR ตามเงื่อนไข</td></tr>
-              ) : pagedDars.map(dar => (
+              ) : pagedDars.map(dar => {
+                const original = originalState(dar);
+                return (
                 <tr key={dar.id} data-dar-id={dar.id} className="hover:bg-indigo-50/30">
                   <td className="px-3 py-1.5 align-middle">
                     <button type="button" onClick={() => { setSelectedDarForReview(dar); setReviewRemarks(dar.dccRemarks || ''); }} className="font-mono font-semibold text-indigo-700 hover:underline whitespace-nowrap">{dar.id}</button>
@@ -640,13 +666,14 @@ export const DarManagement: React.FC = () => {
                       {dar.status === 'CANCELLED' && '⚫ ยกเลิกคำขอแล้ว'}
                     </div>
                     <div className="truncate text-slate-500">{dar.requestType === 'NEW' ? 'เอกสารใหม่' : dar.requestType === 'REVISION' ? 'ขอแก้ไข' : 'ขอยกเลิก'}</div>
+                    {(isDcc || dar.originalDownloads) && <div className="whitespace-normal text-[13px] font-semibold text-slate-700">{original.label}</div>}
                   </td>
                   <td className="px-3 py-1.5 align-middle">
                     <div className="flex items-center gap-1 whitespace-nowrap [&>button]:inline-flex [&>button]:h-[30px] [&>button]:min-w-[30px] [&>button]:shrink-0 [&>button]:items-center [&>button]:justify-center [&>button]:rounded-md [&>button]:border [&>button]:disabled:cursor-not-allowed [&>button]:disabled:opacity-50 [&_svg]:h-4 [&_svg]:w-4">
-                      <button type="button" title="ดาวน์โหลดไฟล์แนบ" aria-label={`ดาวน์โหลด ${dar.id}`} onClick={() => handleDownloadDarDraft(dar)} disabled={downloadingDarId !== null} className="border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100">
+                      <button type="button" title={original.disabled ? original.label : isDcc ? 'บันทึกต้นฉบับลงเครื่องและลบไฟล์แนบ DAR' : 'ดาวน์โหลดไฟล์แนบ'} aria-label={`ดาวน์โหลด ${dar.id}`} onClick={() => handleDownloadDarDraft(dar)} disabled={downloadingDarId !== null || original.disabled} className="border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100">
                         {downloadingDarId === dar.id ? <RefreshCw className="animate-spin" /> : <Download />}
                       </button>
-                      <button type="button" title="เปิดดูเอกสาร" aria-label={`เปิดดู ${dar.id}`} onClick={() => openDarAttachment(dar)} className="border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"><Eye /></button>
+                      <button type="button" disabled={original.unavailable} title="เปิดดูเอกสาร" aria-label={`เปิดดู ${dar.id}`} onClick={() => openDarAttachment(dar)} className="border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"><Eye /></button>
                       <button type="button" title="พิมพ์ A4" aria-label={`พิมพ์ ${dar.id}`} onClick={() => setSelectedDarForPrint(dar)} className="border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"><Printer /></button>
                       <button type="button" title="รายละเอียด / พิจารณา" aria-label={`รายละเอียด / พิจารณา ${dar.id}`} onClick={() => { setSelectedDarForReview(dar); setReviewRemarks(dar.dccRemarks || ''); }} className="border-slate-900 bg-slate-900 text-white hover:bg-slate-800"><FileText /></button>
                       {isDcc && <button type="button" title="DCC แก้ไขข้อมูล" aria-label={`DCC แก้ไขข้อมูล ${dar.id}`} onClick={() => openDarCorrection(dar)} className="border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50"><PenLine /></button>}
@@ -656,7 +683,7 @@ export const DarManagement: React.FC = () => {
                     </div>
                   </td>
                 </tr>
-              ))}
+              ); })}
             </tbody>
           </table>
         </div>

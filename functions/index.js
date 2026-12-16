@@ -1225,9 +1225,19 @@ exports.repairQaQcAccess = onCall({ region: REGION, timeoutSeconds: 540, memory:
 
 
 
+const darOriginalTransfer = require('./darOriginalTransfer').createDarOriginalTransfer({
+  getFirestore, getStorage, requireDcc, HttpsError,
+});
+exports.finishDarOriginal = onCall({ region: REGION, timeoutSeconds: 60 }, darOriginalTransfer.finish);
+exports.retryDarOriginalCleanup = onSchedule({
+  schedule: 'every 15 minutes', timeZone: 'Asia/Bangkok', region: REGION,
+}, darOriginalTransfer.retry);
+
 // Send original DAR bytes through the authenticated endpoint, independent of Storage CORS.
-exports.downloadDarAttachmentFile = onRequest({ region: REGION, timeoutSeconds: 120, memory: '256MiB' }, async (request, response) => {
-  setDownloadCors(request, response);
+exports.downloadDarAttachmentFile = onRequest({ region: REGION, timeoutSeconds: 120, memory: '512MiB', concurrency: 2 }, async (request, response) => {
+  setDownloadCors(response);
+  response.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-DCS-Transfer');
+  response.set('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, X-DCS-Transfer');
   if (request.method === 'OPTIONS') return response.status(204).send('');
   if (request.method !== 'GET') return response.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
   const token = String(request.get('authorization') || '').match(/^Bearer (.+)$/i)?.[1];
@@ -1247,6 +1257,18 @@ exports.downloadDarAttachmentFile = onRequest({ region: REGION, timeoutSeconds: 
     const attachment = (previous ? dar.previousRevision?.attachments || [] : getDarAttachments(dar))[index];
     const pathAllowed = previous ? isPreviousPath(attachment?.storagePath, darId) : attachment && isDarAttachmentPath(attachment.storagePath, darId, !dar.attachments?.length);
     if (!attachment || !pathAllowed) return response.status(404).json({ error: 'FILE_NOT_FOUND' });
+    if (!previous && dar.originalDownloads?.[index]) return response.status(410).json({ error: 'ALREADY_SAVED' });
+    if (request.query.mode === 'save') {
+      if (previous || profile.role !== 'DCC_ADMIN') return response.status(403).json({ error: 'FORBIDDEN' });
+      const transferId = request.get('X-DCS-Transfer');
+      const bytes = await darOriginalTransfer.start({ darId, index, transferId, uid: decoded.uid, dar });
+      response.set('X-DCS-Transfer', transferId);
+      response.set('Content-Type', 'application/octet-stream');
+      return response.status(200).send(bytes);
+    }
+    if (!previous && profile.role === 'DCC_ADMIN' && request.query.mode !== 'preview') {
+      return response.status(409).json({ error: 'SAVE_REQUIRED' });
+    }
     const file = getStorage().bucket().file(attachment.storagePath);
     const [exists] = await file.exists();
     if (!exists) return response.status(404).json({ error: 'FILE_NOT_FOUND' });
@@ -1263,6 +1285,8 @@ exports.downloadDarAttachmentFile = onRequest({ region: REGION, timeoutSeconds: 
       stream.pipe(response);
     });
   } catch (error) {
+    if (!response.headersSent && error instanceof HttpsError) return response.status(409).json({ error: 'TRANSFER_ERROR', message: error.message });
+    if (!response.headersSent && Number(error.code) === 404) return response.status(404).json({ error: 'FILE_NOT_FOUND' });
     console.error('DAR_ATTACHMENT_DOWNLOAD_FAILED', error);
     if (response.headersSent) response.destroy(error);
     else response.status(String(error.code || '').startsWith('auth/') ? 401 : 500).json({ error: 'DOWNLOAD_FAILED' });

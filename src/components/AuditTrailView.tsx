@@ -52,6 +52,8 @@ export const AuditTrailView: React.FC = () => {
         return { label: '📝 DAR สร้างขึ้น', color: 'bg-amber-100 text-amber-800 border-amber-200' };
       case 'DAR_REVIEWED':
         return { label: '👤 DCC ตรวจสอบ DAR', color: 'bg-blue-100 text-blue-800 border-blue-200' };
+      case 'DAR_ORIGINAL_DOWNLOADED':
+        return { label: 'DCC บันทึกต้นฉบับ DAR', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
       case 'DOCUMENT_REGISTERED':
         return { label: '📊 ขึ้นทะเบียนเอกสาร', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' };
       case 'MASTER_LIST_UPDATED':
@@ -133,6 +135,7 @@ export const AuditTrailView: React.FC = () => {
               <option value="ALL">📋 ทุกประเภทเหตุการณ์ (All Events)</option>
               <option value="DAR_CREATED">📝 DAR สร้างขึ้น</option>
               <option value="DAR_REVIEWED">👤 DCC ตรวจสอบ DAR</option>
+              <option value="DAR_ORIGINAL_DOWNLOADED">DCC บันทึกต้นฉบับ DAR</option>
               <option value="DOCUMENT_REGISTERED">📊 ขึ้นทะเบียนเอกสาร</option>
               <option value="MASTER_LIST_UPDATED">⚡ Master List อัปเดต</option>
               <option value="CONTROLLED_COPY_STAMPED">🖨️ ตราประทับ Controlled</option>

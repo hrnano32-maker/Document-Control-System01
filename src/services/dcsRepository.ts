@@ -28,6 +28,7 @@ import { findConflictingCopyRequest } from '../utils/copyRequests';
 import { getMasterRevisionHistory, revisionKey } from '../utils/masterRevisions';
 
 import { MAX_DAR_PDFS, formatPdfSize, validateDarPdf, getDarAttachments } from '../utils/darAttachments';
+import { pickOriginal, writeAndVerify } from '../utils/darOriginal';
 import { assertExistingDarMaster, identityWarnings, numberText, type DarIdentity } from '../utils/darIdentity';
 import { getDarMasterRows, masterDocumentKey, planDarMasterRegistration } from '../utils/darMasterRegistration';
 import { validateAdditionalCurrentRevisions } from '../utils/darRevisionDisplay';
@@ -1089,21 +1090,91 @@ export const reviseMasterDocument = async (user: CurrentUserSession, master: Mas
 
 
 
-export const downloadDarAttachmentFromServer = async (darId: string, index: number, group: 'new' | 'previous' = 'new'): Promise<Blob> => {
+export const downloadDarAttachmentFromServer = async (darId: string, index: number, group: 'new' | 'previous' = 'new', mode: 'download' | 'preview' | 'save' = 'download', transferId?: string): Promise<Blob> => {
   if (!auth.currentUser) throw new Error('กรุณาเข้าสู่ระบบใหม่');
   const token = await auth.currentUser.getIdToken();
-  const query = new URLSearchParams({ darId, index: String(index), group });
+  const query = new URLSearchParams({ darId, index: String(index), group, mode });
   const response = await fetch(`https://asia-southeast1-dar-online-form.cloudfunctions.net/downloadDarAttachmentFile?${query}`, {
-    headers: { Authorization: `Bearer ${token}` }, cache: 'no-store',
+    headers: { Authorization: `Bearer ${token}`, ...(transferId ? { 'X-DCS-Transfer': transferId } : {}) }, cache: 'no-store',
   });
   if (!response.ok) {
-    const error = await response.json().then(data => data.error).catch(() => 'DOWNLOAD_FAILED');
+    const { error, message } = await response.json().catch(() => ({ error: 'DOWNLOAD_FAILED' }));
+    if (error === 'TRANSFER_ERROR' && message) throw new Error(message);
+    if (error === 'ALREADY_SAVED') throw new Error('DCC ดาวน์โหลดต้นฉบับนี้แล้ว');
+    if (error === 'SAVE_REQUIRED') throw new Error('กรุณารีเฟรชหน้าเพื่อบันทึกต้นฉบับลงเครื่อง');
     const messages: Record<string, string> = { FORBIDDEN: 'ไม่มีสิทธิ์เปิดไฟล์แนบของ DAR นี้', FILE_NOT_FOUND: 'ไม่พบไฟล์แนบในระบบ กรุณาติดต่อ DCC', DAR_NOT_FOUND: 'ไม่พบใบ DAR นี้', INACTIVE_USER: 'บัญชีไม่มีสิทธิ์ใช้งาน กรุณาติดต่อ DCC' };
     throw new Error(messages[error] || 'ดาวน์โหลดไฟล์แนบ DAR ไม่สำเร็จ กรุณาลองใหม่');
+  }
+  if (mode === 'save' && (!transferId || response.headers.get('X-DCS-Transfer') !== transferId)) {
+    throw new Error('เซิร์ฟเวอร์ยังไม่รองรับการบันทึกต้นฉบับแบบครั้งเดียว');
   }
   return response.blob();
 };
 
+type DarReceipt = { darId: string; index: number; transferId: string; digest?: string; cancel?: boolean };
+const finishDarOriginal = (data: DarReceipt) => httpsCallable<DarReceipt, { status: 'DELETED' | 'PURGE_PENDING' | 'CANCELLED' }>(
+  firebaseFunctions, 'finishDarOriginal',
+)(data);
+
+const receiptKey = (uid: string, darId: string, index: number) => `dcs:original:${uid}:${darId}:${index}`;
+async function confirmOriginal(key: string, receipt: DarReceipt) {
+  const forget = () => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(key) || 'null');
+      if (stored?.transferId === receipt.transferId) localStorage.removeItem(key);
+    } catch { /* storage may be disabled */ }
+  };
+  try {
+    const result = await finishDarOriginal(receipt);
+    forget();
+    return result.data.status;
+  } catch (error) {
+    // The reservation may have been replaced after a long disconnection.
+    if (['functions/permission-denied', 'functions/data-loss', 'functions/invalid-argument'].includes((error as { code?: string }).code || '')) forget();
+    throw error;
+  }
+}
+
+// Retry only the receipt, never a second file transfer, after a network loss.
+export async function retryDarReceipts(uid: string) {
+  let keys: string[];
+  try { keys = Object.keys(localStorage).filter(key => key.startsWith(`dcs:original:${uid}:`)); }
+  catch { return; }
+  for (const key of keys) {
+    if (auth.currentUser?.uid !== uid) return;
+    try {
+      const receipt = JSON.parse(localStorage.getItem(key) || 'null') as DarReceipt;
+      if (receipt?.digest && !receipt.cancel) await confirmOriginal(key, receipt);
+    } catch { /* connection may still be offline */ }
+  }
+}
+
+export async function saveDarOriginal(darId: string, index: number, name: string) {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('กรุณาเข้าสู่ระบบใหม่');
+  const key = receiptKey(uid, darId, index);
+  let pending: string | null = null;
+  try { pending = localStorage.getItem(key); } catch { /* private browsing */ }
+  if (pending) return confirmOriginal(key, JSON.parse(pending));
+  if (!window.confirm(`บันทึก ${name} ลงเครื่องได้ครั้งเดียว\nหลังตรวจสอบไฟล์แล้ว ระบบจะลบไฟล์แนบนี้ออกจาก DAR ทันที กรุณาเลือกที่เก็บที่ปลอดภัย`)) return;
+  const handle = await pickOriginal(`${darId}-${String(index + 1).padStart(2, '0')}-${name}`);
+  if (!handle) return;
+  const transfer = { darId, index, transferId: crypto.randomUUID() };
+  let digest: string;
+  try {
+    const blob = await downloadDarAttachmentFromServer(darId, index, 'new', 'save', transfer.transferId);
+    digest = await writeAndVerify(handle, blob);
+  } catch (error) {
+    await finishDarOriginal({ ...transfer, cancel: true }).catch(() => undefined);
+    throw error;
+  }
+  const receipt = { ...transfer, digest };
+  try { localStorage.setItem(key, JSON.stringify(receipt)); } catch { /* still confirm immediately */ }
+  try { return await confirmOriginal(key, receipt); }
+  catch {
+    throw new Error('บันทึกลงเครื่องแล้ว แต่ยังยืนยันกับเซิร์ฟเวอร์ไม่ได้ โปรดเก็บไฟล์ไว้และเปิดหน้า DAR อีกครั้งเมื่อเชื่อมต่อได้');
+  }
+}
 
 export const subscribeDocumentReturns = (user: CurrentUserSession, callback: (rows: DocumentReturnRequest[], fromCache: boolean) => void, onError: (error: Error) => void) => {
   const constraints = user.userRole === 'DCC_ADMIN' ? [] : [where('dept', '==', canonicalDistributionDepartment(user.currentDept))];
