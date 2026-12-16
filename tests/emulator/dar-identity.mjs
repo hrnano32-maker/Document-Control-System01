@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { initializeApp, deleteApp } from 'firebase/app';
-import { connectFirestoreEmulator, getFirestore, doc, setDoc, updateDoc, writeBatch, terminate } from 'firebase/firestore';
+import { connectFirestoreEmulator, getFirestore, doc, setDoc, updateDoc, writeBatch, terminate, getDoc, getDocs, collection, deleteDoc } from 'firebase/firestore';
 
 const host = process.env.FIRESTORE_EMULATOR_HOST;
 const project = 'demo-dcs-identity';
@@ -23,6 +23,14 @@ try {
   await setDoc(master,{docNo:'DOC-A',docNameTh:'เอกสารเดิม',darReferenceId:'DAR-NEW'});
   await updateDoc(master,{docNameTh:'ชื่อใหม่',currentRevision:'01',darReferenceId:'DAR-REV'});
   await denied(updateDoc(master,{docNo:'DOC-OTHER'}));
+  const alias = doc(db,'dcs_document_codes','DOC-FIXED');
+  await denied(setDoc(alias,{masterId:'DOC-A'}));
+  await seed('dcs_document_codes/DOC-FIXED',{masterId:'DOC-A'});
+  assert.equal((await getDoc(alias)).data().masterId,'DOC-A');
+  await denied(getDocs(collection(db,'dcs_document_codes')));
+  await denied(updateDoc(alias,{masterId:'DOC-C'}));
+  await denied(deleteDoc(alias));
+  await denied(setDoc(doc(db,'dcs_documents','DOC-FIXED'),{docNo:'DOC-FIXED',darReferenceId:'DAR-NEW'}));
   await denied(setDoc(doc(db,'dcs_documents','DOC-C'),{docNo:'DOC-C',darReferenceId:'DAR-REV'}));
   await denied(updateDoc(master,{supersededByDocumentId:'DOC-C'}));
   await denied(updateDoc(rev,{requestType:'NEW'}));

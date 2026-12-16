@@ -11,6 +11,7 @@ import {
   query,
   where,
   runTransaction,
+  type Transaction,
   setDoc,
   Timestamp,
   updateDoc,
@@ -353,13 +354,35 @@ const darSubmissionStep = async <T,>(stage: string, operation: () => Promise<T>)
   }
 };
 
+// A spelling correction never moves the Master or its archive. Resolve the
+// displayed number to the existing ID, including in registration transactions.
+async function readMasterByKey(key: string, tx?: Transaction): Promise<MasterDocument | undefined> {
+  const read = (collectionName: string, id: string) => {
+    const ref = doc(db, collectionName, id);
+    return tx ? tx.get(ref) : getDocFromServer(ref);
+  };
+  const direct = await read('dcs_documents', key);
+  if (direct.exists()) return { ...direct.data(), id: key } as MasterDocument;
+  const pointer = await read('dcs_document_codes', key);
+  const id = pointer.exists() && pointer.data()?.masterId;
+  if (!id) return undefined;
+  const master = await read('dcs_documents', id);
+  if (!master.exists()) throw new Error('ไม่พบทะเบียนที่เชื่อมกับรหัสนี้ กรุณาติดต่อ DCC');
+  return { ...master.data(), id } as MasterDocument;
+}
+
+async function readMasters(tx: Transaction, rows: { key: string }[]) {
+  return Object.fromEntries(await Promise.all(rows.map(async ({ key }) =>
+    [key, await readMasterByKey(key, tx)] as const)));
+}
+
 // Re-read the registry before the requester submits or DCC approves. A title
 // match is advisory; only an existing number can identify a revision.
 export async function checkDarIdentityForAction(input: DarIdentity, confirm?: (message: string) => Promise<boolean> | boolean) {
   const rows = [input, ...(input.additionalDocuments || [])];
   const catalog: MasterDocument[] = input.requestType === 'NEW'
     ? (await getDocsFromServer(collection(db, 'dcs_documents'))).docs.map(doc => ({ ...doc.data(), id: doc.id } as MasterDocument))
-    : (await Promise.all(rows.map(row => getDocFromServer(doc(db, 'dcs_documents', masterDocumentKey(row.docNo)))))).flatMap(snap => snap.exists() ? [{ ...snap.data(), id: snap.id } as MasterDocument] : []);
+    : (await Promise.all(rows.map(row => readMasterByKey(masterDocumentKey(row.docNo))))).filter((doc): doc is MasterDocument => !!doc);
   for (const row of rows) {
     const master = catalog.find(doc => numberText(doc.docNo) === numberText(row.docNo));
     if (input.requestType === 'NEW') {
@@ -572,7 +595,13 @@ export const correctDarRecord = async (
       if (!merged.currentRevision || !merged.proposedRevision) throw new Error('กรุณาระบุ Revision ให้ครบ');
       const rows = merged.additionalDocuments || [];
       if (rows.length > 5 || rows.some(row => !row.docNo || !row.docNameTh || !row.revision || !row.reason)) throw new Error('กรุณากรอกข้อมูลรายการเพิ่มเติมให้ครบ และไม่เกิน 5 รายการ');
-      getDarMasterRows(merged);
+      const masterRows = getDarMasterRows(merged);
+      if (merged.requestType === 'NEW' && (changes.docNo || changes.additionalDocuments)) {
+        const originalCodes = new Set([latest, ...(latest.additionalDocuments || [])].map(row => masterDocumentKey(row.docNo)));
+        for (const row of masterRows) {
+          if (!originalCodes.has(row.key) && await readMasterByKey(row.key, tx)) throw new Error(`รหัส ${row.docNo} มีใน Master List แล้ว`);
+        }
+      }
     }
     if (latest.previousRevision && (merged.docNo !== latest.docNo || merged.currentRevision !== latest.currentRevision)) throw new Error('รหัสเอกสารหรือ Rev. เดิมอ้างอิงไฟล์ฉบับเดิมที่เก็บไว้แล้ว ไม่สามารถเปลี่ยนให้ไม่ตรงกับไฟล์ได้');
     if (!merged.reasonForChange) throw new Error('กรุณาระบุเหตุผลการดำเนินการ');
@@ -603,12 +632,9 @@ export const reviewDarRecord = async (user: CurrentUserSession, dar: DarRecord, 
         live.requestDept !== dar.requestDept || live.targetEffectiveDate !== dar.targetEffectiveDate ||
         !sameDarCorrectionValue('additionalDocuments', getDarMasterRows(live), getDarMasterRows(dar))) throw new Error('ข้อมูล DAR เปลี่ยน กรุณาเปิดใบ DAR ใหม่เพื่อตรวจสอบ');
       if (!live.requesterSignature || !live.deptApproverSignature) throw new Error('ลายเซ็นผู้ยื่นและผู้อนุมัติในหน่วยงานยังไม่ครบ');
-      const masters = await Promise.all(getDarMasterRows(live).map(async row => {
-        const snap = await tx.get(doc(db, 'dcs_documents', row.key));
-        return [row.key, snap.exists() ? { ...snap.data(), id: row.key } as MasterDocument : undefined] as const;
-      }));
+      const masters = await readMasters(tx, getDarMasterRows(live));
       const now = new Date().toISOString();
-      planDarMasterRegistration({ ...live, status:'APPROVED' }, Object.fromEntries(masters), user.userName, now, 'register');
+      planDarMasterRegistration({ ...live, status:'APPROVED' }, masters, user.userName, now, 'register');
       tx.update(darRef, { ...patch, updatedAt:now });
     });
   }
@@ -637,9 +663,6 @@ export const registerDarRecord = async (user: CurrentUserSession, dar: DarRecord
   if (user.userRole !== 'DCC_ADMIN') throw new Error('เฉพาะ DCC เท่านั้นที่ขึ้นทะเบียนเอกสารได้');
   if (Object.keys(links).length) throw new Error('ไม่อนุญาตให้เปลี่ยนหมายเลขเอกสารผ่านใบ DAR ขอแก้ไข');
   const openedRows = getDarMasterRows(dar);
-  const ids = openedRows.map(row => row.key);
-  const refs = ids.map(id => doc(db, 'dcs_documents', id));
-  const masterRef = doc(db, 'dcs_documents', openedRows[0].key);
   const darRef = doc(db, 'dcs_dars', dar.id);
   const registrationResult = await runTransaction(db, async tx => {
     const darSnap = await tx.get(darRef);
@@ -647,19 +670,18 @@ export const registerDarRecord = async (user: CurrentUserSession, dar: DarRecord
     const currentDar = { ...darSnap.data(), id: dar.id } as DarRecord;
     const rows = getDarMasterRows(currentDar);
     if (currentDar.requestType !== dar.requestType || currentDar.requestDept !== dar.requestDept || currentDar.targetEffectiveDate !== dar.targetEffectiveDate || !sameDarCorrectionValue('additionalDocuments', rows, openedRows)) throw new Error('รายการเอกสารใน DAR เปลี่ยน กรุณารีเฟรชก่อนขึ้นทะเบียน');
-    const snapshots = await Promise.all(refs.map(ref => tx.get(ref)));
-    const previousById: Record<string, MasterDocument | undefined> = Object.fromEntries(snapshots.map((snap, index) => [refs[index].id, snap.exists() ? { ...snap.data(), id: refs[index].id } as MasterDocument : undefined]));
-    const previous = previousById[masterRef.id];
+    const previousById = await readMasters(tx, rows);
+    const previous = previousById[rows[0].key];
     if (currentDar.status === 'REGISTERED' && previous?.darReferenceId === dar.id) return { alreadyRegistered: true, previousFile: null, linked: !!currentDar.linkedPreviousDocuments?.length };
     const now = new Date().toISOString();
     const plan = planDarMasterRegistration(currentDar, previousById, user.userName, now, 'register', links);
     for (const record of plan.records) tx.set(doc(db, 'dcs_documents', record.id), clean(record));
     tx.update(darRef, { status: 'REGISTERED', updatedAt: now });
-    return { alreadyRegistered: false, linked: false, previousFile: previous?.currentFileStoragePath ? { path: previous.currentFileStoragePath, revision: previous.currentRevision, newRevision: currentDar.proposedRevision || currentDar.currentRevision || '00' } : null };
+    return { alreadyRegistered: false, linked: false, previousFile: previous?.currentFileStoragePath ? { docId: previous.id, path: previous.currentFileStoragePath, revision: previous.currentRevision, newRevision: currentDar.proposedRevision || currentDar.currentRevision || '00' } : null };
   });
   const previousFile = registrationResult.previousFile;
   if (previousFile && (previousFile.revision !== previousFile.newRevision || dar.requestType === 'OBSOLETE')) {
-    await httpsCallable(firebaseFunctions, 'cancelPreviousRevision')({ docId: masterRef.id, previousPath: previousFile.path, previousRevision: previousFile.revision, newRevision: previousFile.newRevision });
+    await httpsCallable(firebaseFunctions, 'cancelPreviousRevision')({ docId: previousFile.docId, previousPath: previousFile.path, previousRevision: previousFile.revision, newRevision: previousFile.newRevision });
   }
   if (!registrationResult.alreadyRegistered) await writeAudit(user, 'DOCUMENT_REGISTERED', dar.docNo, dar.proposedRevision, `ขึ้นทะเบียนจาก ${dar.id} เข้า Master List`, { darId: dar.id });
   if (dar.requestType !== 'OBSOLETE') {
@@ -685,7 +707,6 @@ export const registerDarRecord = async (user: CurrentUserSession, dar: DarRecord
 export const recoverDarMasterDocuments = async (user: CurrentUserSession, opened: DarRecord) => {
   if (user.userRole !== 'DCC_ADMIN' || auth.currentUser?.uid !== user.uid) throw new Error('เฉพาะ DCC ที่เข้าสู่ระบบเท่านั้นที่เติมรายการได้');
   const openedRows = getDarMasterRows(opened);
-  const refs = openedRows.map(row => doc(db, 'dcs_documents', row.key));
   const darRef = doc(db, 'dcs_dars', opened.id);
   return runTransaction(db, async tx => {
     const darSnap = await tx.get(darRef);
@@ -693,8 +714,7 @@ export const recoverDarMasterDocuments = async (user: CurrentUserSession, opened
     const dar = { ...darSnap.data(), id: opened.id } as DarRecord;
     const rows = getDarMasterRows(dar);
     if (rows.map(row => row.key).join('|') !== openedRows.map(row => row.key).join('|')) throw new Error('รายการเอกสารเปลี่ยน กรุณารีเฟรช');
-    const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
-    const previousById = Object.fromEntries(snaps.map((snap, index) => [refs[index].id, snap.exists() ? snap.data() as MasterDocument : undefined]));
+    const previousById = await readMasters(tx, rows);
     const now = new Date().toISOString();
     const plan = planDarMasterRegistration(dar, previousById, user.userName, now, 'recover');
     for (const record of plan.records) tx.set(doc(db, 'dcs_documents', record.id), clean(record));
@@ -1075,7 +1095,10 @@ export const saveMasterDocument = async (user: CurrentUserSession, input: Omit<M
   const id = documentKey(input.docNo);
   const now = new Date().toISOString();
   const record: MasterDocument = clean({ ...input, id, createdAt: now, updatedAt: now, revisionHistory: [{ rev: input.currentRevision, effectiveDate: input.effectiveDate, darNo: input.darReferenceId, reason: 'ขึ้นทะเบียนโดย DCC', registeredBy: user.userName, registeredDate: now.slice(0, 10), status: 'ACTIVE', controlledDriveLink: input.controlledDriveLink || '' }] });
-  await setDoc(doc(db, 'dcs_documents', id), record);
+  await runTransaction(db, async tx => {
+    if (await readMasterByKey(id, tx)) throw new Error(`รหัส ${input.docNo} มีใน Master List แล้ว`);
+    tx.set(doc(db, 'dcs_documents', id), record);
+  });
   await writeAudit(user, 'DOCUMENT_REGISTERED', record.docNo, record.currentRevision, 'ขึ้นทะเบียนเอกสารโดย DCC');
 };
 

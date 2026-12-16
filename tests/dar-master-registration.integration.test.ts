@@ -66,6 +66,23 @@ test('a conflict or stale changed DAR does not partially write any Master docume
 });
 
 
+test('a revision after DCC fixes a code updates the original Master, archive reference and distribution set', async () => {
+  const dar = { ...base(), requestType: 'REVISION', currentRevision: '00', proposedRevision: '01', previousEffectiveDate: '2026-01-01',
+    additionalDocuments: [{ ...base().additionalDocuments[0], currentRevision: '00', revision: '01', previousEffectiveDate: '2026-01-01' }] };
+  const { h, repo } = await setup(dar);
+  for (const [i, row] of [dar, ...dar.additionalDocuments].entries()) {
+    const id = 'ORIGINAL-' + i;
+    h.store.set('dcs_document_codes/' + row.docNo, { masterId: id });
+    h.store.set('dcs_documents/' + id, { id, docNo: row.docNo, status:'ACTIVE', ownerDept:'HR', docNameTh:'ชื่อเดิม',
+      currentRevision:'00', effectiveDate:'2026-01-01', darReferenceId:'DAR-OLD', revisionHistory:[], createdAt:'2026-01-01' });
+  }
+  await repo.registerDarRecord(dcc, dar);
+  assert.equal(h.store.get('dcs_documents/ORIGINAL-0').currentRevision, '01');
+  assert.equal(h.store.get('dcs_documents/ORIGINAL-1').distributionSetDocId, 'ORIGINAL-0');
+  assert.equal(h.store.get('dcs_documents/ORIGINAL-1').id, 'ORIGINAL-1');
+  assert.equal([...h.store.keys()].filter(k=>k.startsWith('dcs_documents/')).length, 2);
+});
+
 test('a new number is refused with or without a legacy link; renaming with the original number updates one Master', async () => {
   const dar = { ...base(), requestType: 'REVISION', currentRevision: '00', proposedRevision: '01', previousEffectiveDate: '2026-01-01', targetEffectiveDate: '2026-12-01', additionalDocuments: [] };
   const { h, repo } = await setup(dar);

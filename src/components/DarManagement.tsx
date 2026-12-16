@@ -52,7 +52,8 @@ import { MasterRevisionDatesModal } from './MasterRevisionDatesModal';
 import { analyzeRevisionSequence, getNextRevision, getSkippedRevisionFields, parseRevisionNumber } from '../utils/revisionHelper';
 import { formatDarRevision } from '../utils/darRevisionDisplay';
 import { isOwnedActiveMaster, identityWarnings } from '../utils/darIdentity';
-import { getDarMasterRows } from '../utils/darMasterRegistration';
+import { getDarMasterRows, masterDocumentKey } from '../utils/darMasterRegistration';
+import { saveDarIdentityIfChanged } from '../services/documentIdentity';
 
 export const DarManagement: React.FC = () => {
   const {
@@ -119,7 +120,10 @@ export const DarManagement: React.FC = () => {
     if (!editingDar || savingCorrection) return;
     setCorrectionError(''); setSavingCorrection(true);
     try {
-      await correctDarRecord(currentUser, editingDar, { ...correction, additionalDocuments: correctionRows }, correctionReason);
+      const values = { ...correction, additionalDocuments: correctionRows };
+      if (!await saveDarIdentityIfChanged(currentUser, editingDar, values, correctionReason)) {
+        await correctDarRecord(currentUser, editingDar, values, correctionReason);
+      }
       setEditingDar(null); setSelectedDarForReview(null);
       alert('บันทึกการแก้ไข DAR สำเร็จ พร้อมบันทึกประวัติ');
     } catch (error) {
@@ -743,7 +747,10 @@ export const DarManagement: React.FC = () => {
         <div role="dialog" aria-modal="true" aria-label={`DCC แก้ไขใบ DAR ${editingDar.id}`} className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/70 p-4">
           <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-5 shadow-xl">
             <h3 className="text-lg font-bold mb-2">DCC แก้ไขใบ DAR {editingDar.id}</h3>
-            <p className="mb-4 text-sm text-amber-800">DCC สามารถแก้ไขวันที่และเหตุผลได้แม้อนุมัติแล้ว โดยระบบตรวจสอบวันที่และเก็บประวัติ การแก้ไขใบ DAR จะไม่เปลี่ยนวันที่ใน Master List โดยอัตโนมัติ</p>
+            <p className="mb-4 text-sm text-amber-800">แก้รหัสและชื่อได้ทั้งเอกสารหลักและรายการเพิ่มเติม ระบบเก็บประวัติการแก้ไขและคงไฟล์ PDF เดิมไว้
+              {editingDar.status === 'REGISTERED' && ' ข้อมูลฉบับปัจจุบันจะเปลี่ยนใน Master List ด้วย'}
+              {correctionDetailsOnly && ' กรุณาบันทึกรหัสและชื่อแยกจากวันที่และเหตุผลในใบ DAR'}
+              {' '}วันที่ใน Master List ต้องแก้แยกต่างหาก</p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {([
                 ['currentRevision', 'Rev. เดิม'], ['proposedRevision', 'Rev. ที่เสนอ'], ['docNo', 'รหัสเอกสาร'], ['docNameTh', 'ชื่อเอกสารภาษาไทย'],
@@ -752,7 +759,7 @@ export const DarManagement: React.FC = () => {
               ] as [keyof typeof correction, string][]).map(([key, label]) => (
                 <label key={key} className="block text-sm font-semibold">{label}
                   <input className="mt-1 w-full rounded-lg border p-2" type={String(key).toLowerCase().includes('date') ? 'date' : 'text'}
-                    disabled={savingCorrection || (editingDar.requestType !== 'NEW' && key === 'docNo') || (correctionDetailsOnly && !['targetEffectiveDate', 'previousEffectiveDate'].includes(String(key)))}
+                    disabled={savingCorrection || (correctionDetailsOnly && ['currentRevision', 'proposedRevision'].includes(String(key)))}
                     value={correction[key]} onChange={e => setCorrection(prev => ({ ...prev, [key]: e.target.value }))} />
                 </label>
               ))}
@@ -772,7 +779,7 @@ export const DarManagement: React.FC = () => {
                     {([['docNo', 'รหัสเอกสาร'], ['docNameTh', 'ชื่อเอกสารภาษาไทย'], ['docNameEn', 'ชื่อเอกสารภาษาอังกฤษ'], ['previousEffectiveDate', 'วันที่เอกสารเดิมมีผล'], ['currentRevision', 'Rev. เดิม'], ['revision', 'Rev. ที่เสนอ'], ['reason', 'เหตุผล']] as const).map(([key, label]) => (
                       <label key={key} className="text-sm font-semibold">{label}
                         <input type={key === 'previousEffectiveDate' ? 'date' : 'text'} className="mt-1 w-full rounded-lg border p-2 disabled:bg-slate-100"
-                          disabled={(editingDar.requestType !== 'NEW' && key === 'docNo') || (!!correctionDetailsOnly && key !== 'previousEffectiveDate')} value={row[key] || ''} onChange={e => setCorrectionRows(items => items.map((item, i) => i === index ? { ...item, [key]: e.target.value } : item))} />
+                          disabled={correctionDetailsOnly && ['currentRevision', 'revision', 'reason'].includes(key)} value={row[key] || ''} onChange={e => setCorrectionRows(items => items.map((item, i) => i === index ? { ...item, [key]: e.target.value } : item))} />
                       </label>
                     ))}
                   </div>
@@ -947,7 +954,7 @@ export const DarManagement: React.FC = () => {
                   <div className="font-bold text-indigo-950">ตรวจสอบเอกสารเดิมใน Master List</div>
                   <p>การแก้ไขใช้รหัสเดิมทุกแถว และบันทึก Rev. ใหม่ในประวัติของเอกสารฉบับนั้น</p>
                   {(() => { try { return getDarMasterRows(selectedDarForReview); } catch { return []; } })().map((row, index) => {
-                    const previous = documents.find(item => item.id === row.key);
+                    const previous = documents.find(item => masterDocumentKey(item.docNo) === row.key);
                     const mismatch = !!(previous?.effectiveDate && row.previousEffectiveDate && previous.effectiveDate !== row.previousEffectiveDate);
                     const showDate = (value?: string) => value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').reverse().join('/') : value || 'ไม่ระบุ';
                     return <div key={row.key} className="block text-sm font-semibold text-slate-800"><label className="block">

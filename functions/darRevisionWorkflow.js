@@ -1,4 +1,5 @@
 const { randomBytes } = require('node:crypto');
+const { masterIdForCode } = require('./documentIdentity');
 const { MAX_DAR_PDFS, MAX_PDF_BYTES, isDarAttachmentPath } = require('./darAttachments');
 const revisionKey = value => String(value || '').trim().replace(/^rev[.\s]*/i, '').replace(/^0+(?=\d)/, '').toUpperCase();
 // Match the client when checking which exact previous file is being captured.
@@ -11,7 +12,6 @@ const previousRevisionKey = value => {
 const isValidPreviousRevision = value => typeof value === 'string' && value.length <= 40
   && /^(?:Rev\.?\s*)?[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$/i.test(value.trim())
   && !/^(?:OBSOLETE|N\/A)$/i.test(value.trim());
-const documentKey = value => encodeURIComponent(String(value || '').trim().toUpperCase()).replace(/%/g, '_');
 const departmentKey = value => ['QA', 'QC', 'QA/QC'].includes(value) ? 'QA/QC' : value;
 const isPreviousPath = (path, darId) => typeof path === 'string' && /^dcs\/dar-previous\/[^/]+\/[^/]+\/[^/]+$/.test(path) && path.split('/')[3] === darId;
 
@@ -39,8 +39,10 @@ function createDarRevisionWorkflow({ getFirestore, getStorage, HttpsError, loadP
     if (!Array.isArray(uploadedAttachments) || uploadedAttachments.length > MAX_DAR_PDFS || typeof useMaster !== 'boolean') fail('invalid-argument', 'ไฟล์ฉบับเดิมไม่ถูกต้อง');
     const darRef = db.collection('dcs_dars').doc(darId);
     if ((await darRef.get()).exists) fail('already-exists', 'ใบ DAR นี้ถูกบันทึกแล้ว');
-    const masterId = documentKey(docNo), masterRef = db.collection('dcs_documents').doc(masterId), masterSnap = await masterRef.get();
+    const masterId = await masterIdForCode(db, docNo), masterRef = db.collection('dcs_documents').doc(masterId), masterSnap = await masterRef.get();
     const master = masterSnap.exists ? masterSnap.data() : null;
+    const codeChanged = data => data?.docNo && data.docNo.trim().toUpperCase() !== docNo.trim().toUpperCase();
+    if (codeChanged(master)) fail('failed-precondition', 'รหัสเอกสารเปลี่ยนแล้ว กรุณาเลือกจาก Master List อีกครั้ง');
     if (master && profile.role !== 'DCC_ADMIN' && departmentKey(master.ownerDept) !== departmentKey(profile.department)) fail('permission-denied', 'ไม่มีสิทธิ์ใช้ต้นฉบับของหน่วยงานอื่น');
     if (master && previousRevisionKey(master.currentRevision) !== previousRevisionKey(revision)) fail('failed-precondition', `Rev. เดิมไม่ตรงกับ Master List ซึ่งเป็น Rev.${master.currentRevision}`);
     const paths = useMaster && master ? (master.currentFileStoragePaths?.length ? master.currentFileStoragePaths : [master.currentFileStoragePath].filter(Boolean)) : [];
@@ -69,7 +71,7 @@ function createDarRevisionWorkflow({ getFirestore, getStorage, HttpsError, loadP
         const [prepared, existingDar, liveMaster] = await Promise.all([tx.get(ref), tx.get(darRef), tx.get(masterRef)]);
         if (existingDar.exists) fail('already-exists', 'ใบ DAR นี้ถูกบันทึกแล้ว');
         if (prepared.exists && prepared.data().uid !== request.auth.uid) fail('permission-denied', 'เลขที่ DAR นี้ถูกจองโดยบัญชีอื่น');
-        if (liveMaster.exists && previousRevisionKey(liveMaster.data().currentRevision) !== previousRevisionKey(revision)) fail('failed-precondition', 'Rev. ใน Master List เปลี่ยนแล้ว กรุณาตรวจสอบอีกครั้ง');
+        if (liveMaster.exists !== masterSnap.exists || codeChanged(liveMaster.data()) || (liveMaster.exists && previousRevisionKey(liveMaster.data().currentRevision) !== previousRevisionKey(revision))) fail('failed-precondition', 'ข้อมูลใน Master List เปลี่ยนแล้ว กรุณาตรวจสอบอีกครั้ง');
         tx.set(ref, { uid: request.auth.uid, previous });
       });
       committed = true;

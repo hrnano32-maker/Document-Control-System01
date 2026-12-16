@@ -90,9 +90,15 @@ service cloud.firestore {
       return dar == '' || (dar is string && dar.matches('[^/]+')
         && get(/databases/$(database)/documents/dcs_dars/$(dar)).data.requestType == 'NEW');
     }
+    // Corrected code -> { masterId: string }. Only the correction callable writes these.
+    match /dcs_document_codes/{id} {
+      allow get: if activeUser();
+      allow list, write: if false;
+    }
     match /dcs_documents/{id} {
       allow read: if activeUser();
-      allow create: if isDcc() && mayCreateMaster(request.resource.data);
+      allow create: if isDcc() && mayCreateMaster(request.resource.data)
+        && !exists(/databases/$(database)/documents/dcs_document_codes/$(id));
       allow update: if isDcc() && !request.resource.data.diff(resource.data).affectedKeys()
         .hasAny(['docNo', 'supersededByDocumentId', 'supersededByDocNo', 'renumberedByDarId']);
       allow delete: if false;

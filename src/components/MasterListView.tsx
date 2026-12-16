@@ -3,14 +3,16 @@ import { useDcs } from '../context/DcsContext';
 import { MasterDocument, DOCUMENT_TYPES, DEPARTMENTS, DocumentType } from '../types';
 import { MasterListPrintModal } from './MasterListPrintModal';
 import { MasterRevisionDatesModal } from './MasterRevisionDatesModal';
+import { MasterIdentityModal } from './MasterIdentityModal';
 import { restoreMasterRevisionDates } from '../services/masterDateRepository';
 import { findExistingDistribution, initialDistributionSelection, canonicalDistributionDepartment, resolveDistributionAnchor, isDistributedMasterForDepartment } from '../utils/distributionReopen';
 import { getMasterRevisionHistory, hasMissingRevisionDates } from '../utils/masterRevisions';
 import { validateDarPdf } from '../utils/darAttachments';
-import { getDarMasterRows } from '../utils/darMasterRegistration';
+import { getDarMasterRows, masterDocumentKey } from '../utils/darMasterRegistration';
 import { recoverDarMasterDocuments } from '../services/dcsRepository';
 import {
   FileText,
+  PenLine,
   Search,
   Filter,
   History,
@@ -64,6 +66,7 @@ export const MasterListView: React.FC = () => {
   const [distProgressPercent, setDistProgressPercent] = useState(0);
 
   const [editingDates, setEditingDates] = useState<MasterDocument | null>(null);
+  const [editingIdentity, setEditingIdentity] = useState<MasterDocument | null>(null);
   const [dateMessage, setDateMessage] = useState('');
   const [restoringDates, setRestoringDates] = useState(false);
   const [restoreError, setRestoreError] = useState('');
@@ -91,7 +94,7 @@ export const MasterListView: React.FC = () => {
   // Only DCC repairs them, with each absent record rechecked in a transaction.
   useEffect(() => {
     if (currentUser.userRole !== 'DCC_ADMIN') return;
-    const known = new Map<string, MasterDocument>(masterListDocuments.map(master => [master.id, master]));
+    const known = new Map<string, MasterDocument>(masterListDocuments.map(master => [masterDocumentKey(master.docNo), master]));
     const candidates = dars.filter(dar => {
       if (dar.status !== 'REGISTERED' || dar.requestType !== 'NEW' || !dar.additionalDocuments?.length || attemptedDarRecovery.current.has(dar.id)) return false;
       try {
@@ -550,6 +553,9 @@ export const MasterListView: React.FC = () => {
                             <History className="w-4.5 h-4.5" /><span className="sr-only max-lg:not-sr-only">ประวัติ</span>
                           </button>
 
+                          {currentUser.userRole === 'DCC_ADMIN' && <button type="button" onClick={() => { setDateMessage(''); setEditingIdentity(doc); }} aria-label={`แก้ไขรหัสและชื่อเอกสาร ${doc.docNo}`} title="แก้ไขรหัสและชื่อเอกสาร" className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 p-1.5 text-sm text-indigo-700">
+                            <PenLine className="h-4 w-4" /><span className="sr-only max-lg:not-sr-only">แก้รหัส/ชื่อ</span>
+                          </button>}
                           {currentUser.userRole === 'DCC_ADMIN' && <button type="button" onClick={() => { setDateMessage(''); setEditingDates(doc); }} aria-label={`แก้ไขวันที่ ${doc.docNo}`} className="inline-flex items-center rounded-lg border border-indigo-200 bg-indigo-50 p-1.5 text-indigo-700" title="แก้ไขวันที่แต่ละ Revision และวันครบกำหนดทบทวน">
                             <Calendar className="h-4 w-4" /><span className="sr-only max-lg:not-sr-only">แก้ไขวันที่</span>
                           </button>}
@@ -1039,6 +1045,10 @@ export const MasterListView: React.FC = () => {
         </div>
       )}
 
+      {editingIdentity && currentUser.userRole === 'DCC_ADMIN' && <MasterIdentityModal
+        master={editingIdentity} user={currentUser} onClose={() => setEditingIdentity(null)}
+        onSaved={code => { setEditingIdentity(null); setDateMessage(`บันทึกรหัสและชื่อเอกสาร ${code} พร้อมประวัติการแก้ไขแล้ว`); }}
+      />}
       {editingDates && currentUser.userRole === 'DCC_ADMIN' && <MasterRevisionDatesModal
         document={editingDates} user={currentUser} onClose={() => setEditingDates(null)}
         onSaved={updated => { setEditingDates(null); setDateMessage(`บันทึกวันที่ ${updated.docNo} สำเร็จแล้ว`); if (historyDocument?.id === updated.id) setSelectedDocForHistory(updated); }}

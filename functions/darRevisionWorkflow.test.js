@@ -43,6 +43,17 @@ async function setup() {
   return { api, records, files, master, darId, prepare, distribution, seedReturns, confirm, before: hook => { beforeTransaction = hook; } };
 }
 
+test('a corrected number still opens all previous archived PDFs and rejects the old number', async () => {
+  const h = await setup();
+  h.master.docNo = 'WI-HR-10';
+  h.records.set('dcs_document_codes/WI-HR-10', { masterId: 'WI-HR-01' });
+  await assert.rejects(h.prepare(), /รหัสเอกสารเปลี่ยน/);
+  const previous = await h.prepare({ docNo: 'WI-HR-10' });
+  assert.equal(previous.sourceDocumentId, 'WI-HR-01');
+  assert.equal(previous.docNo, 'WI-HR-10');
+  assert.equal(previous.attachments.length, 2);
+});
+
 test('all previous PDFs become independent immutable snapshots that survive original cleanup', async () => {
   const h = await setup(), oldBytes = h.master.currentFileStoragePaths.map(path => h.files.get(path).bytes);
   const result = await h.prepare(); assert.equal(result.attachments.length, 2);

@@ -57,6 +57,7 @@ async function setup(count = 2, legacy = false) {
     createReadStream: () => Readable.from(files.get(path)),
   }) };
   const context = { ...helpers, exports: {}, REGION: 'test', Buffer, Date, PDFDocument, controlledStamp, CONTROLLED_STAMP_VERSION,
+    masterIdForCode: require('./documentIdentity').masterIdForCode,
     onCall: (_, cb) => cb, onRequest: (_, cb) => cb, getAuth: () => ({ verifyIdToken: async token => ({ uid: token }) }),
     requireDcc: async req => { if (req.auth?.uid !== 'dcc') throw Error('DCC required'); },
     cleanText: value => String(value || ''), safeSegment: value => String(value).replace(/[^A-Za-z0-9_.-]/g, '_'),
@@ -87,6 +88,17 @@ async function setup(count = 2, legacy = false) {
   } });
   return { dar, attachments, records, files, copied, invoke, download, save, finish, transfer, storage, workflow: context.revisionWorkflow, handlers: context.exports };
 }
+test('automatic distribution after correcting a code uses the true Master ID and correct label', async () => {
+  const h = await setup();
+  h.records.set('dcs_document_codes/WI-HR-10', { masterId: 'WI-HR-01' });
+  h.dar.docNo = 'WI-HR-10';
+  h.records.get('dcs_documents/WI-HR-01').docNo = h.dar.docNo;
+  const result = await h.invoke();
+  const distribution = h.records.get('dcs_distributions/' + result.distributionId);
+  assert.equal(distribution.docId, 'WI-HR-01');
+  assert.equal(distribution.docNo, 'WI-HR-10');
+  assert.equal(distribution.sourceStoragePaths.length, 2);
+});
 test('multiple PDF sources produce one distribution, all stamped department files and all clean originals', async () => {
   const h = await setup(); const result = await h.invoke();
   const data = h.records.get('dcs_distributions/' + result.distributionId);

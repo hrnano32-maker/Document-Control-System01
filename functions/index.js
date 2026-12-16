@@ -1,5 +1,6 @@
 const { MAX_PDF_BYTES, getDarAttachments, isDarAttachmentPath, validateDarPdfAttachments } = require('./darAttachments');
 const { createDarRevisionWorkflow, isPreviousPath } = require('./darRevisionWorkflow');
+const { createDocumentIdentityCorrection, masterIdForCode } = require('./documentIdentity');
 const { createCompleteControlledTransfer, createRecordControlledDelivery, transferComplete } = require('./controlledTransfer');
 const { initializeApp } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
@@ -17,6 +18,8 @@ const archiver = require('archiver');
 initializeApp();
 
 const REGION = 'asia-southeast1';
+exports.correctDocumentIdentity = onCall({ region: REGION, timeoutSeconds: 120 },
+  createDocumentIdentityCorrection({ getFirestore, HttpsError }));
 const RED = rgb(0.82, 0, 0);
 const safeSegment = value => String(value).replace(/[^a-zA-Z0-9._-]/g, '_');
 const REGISTRATION_DEPARTMENTS = new Set(['QA/QC', 'Production 1', 'Production 2/3', 'HR', 'Purchasing', 'Warehouse SP', 'Warehouse FG/DL', 'Planning', 'New Model', 'Marketing', 'R&D', 'Maintenance', 'QMR', 'Customer Rep']);
@@ -591,12 +594,15 @@ exports.createAutomaticDistributionFromDar = onCall({ region: REGION, timeoutSec
     if (Number(metadata.size) >= MAX_PDF_BYTES || metadata.contentType !== 'application/pdf') throw new HttpsError('failed-precondition', `${file.name}: ต้องเป็น PDF ขนาดน้อยกว่า 25 MB`);
     await loadPdf(file.storagePath);
   }
-  const masterId = encodeURIComponent(String(dar.docNo || '').trim().toUpperCase()).replace(/%/g, '_');
+  const masterId = await masterIdForCode(db, dar.docNo);
   const masterSnapshot = await db.collection('dcs_documents').doc(masterId).get();
   if (!masterSnapshot.exists || masterSnapshot.data().darReferenceId !== darId || masterSnapshot.data().status !== 'ACTIVE') {
     throw new HttpsError('failed-precondition', 'ไม่พบเอกสาร Revision ล่าสุดใน Master List');
   }
   const master = masterSnapshot.data();
+  if (master.docNo && master.docNo.trim().toUpperCase() !== dar.docNo.trim().toUpperCase()) {
+    throw new HttpsError('failed-precondition', 'รหัสเอกสารในทะเบียนเปลี่ยนแล้ว กรุณาเปิดใบ DAR ใหม่');
+  }
   const allocation = (dar.distributionHolders || []).filter(item => item.checked).map(item => ({
     dept: item.dept,
     copies: Math.max(1, Number(item.copies) || 1),

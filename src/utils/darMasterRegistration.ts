@@ -35,9 +35,10 @@ export function planDarMasterRegistration(
   actor: string, now: string, mode: 'register' | 'recover', links: Record<string, string> = {},
 ) {
   const rows = getDarMasterRows(dar);
-  const primaryId = rows[0].key;
+  const primary = previousById[rows[0].key];
+  const primaryId = primary?.id || rows[0].key;
   if (mode === 'register' && dar.status !== 'APPROVED') throw new Error('สถานะ DAR เปลี่ยน กรุณารีเฟรชและตรวจสอบใหม่');
-  if (mode === 'recover' && (dar.status !== 'REGISTERED' || dar.requestType !== 'NEW' || previousById[primaryId]?.darReferenceId !== dar.id || previousById[primaryId]?.status !== 'ACTIVE' || revisionKey(previousById[primaryId]?.currentRevision || '') !== revisionKey(rows[0].revision))) {
+  if (mode === 'recover' && (dar.status !== 'REGISTERED' || dar.requestType !== 'NEW' || primary?.darReferenceId !== dar.id || primary?.status !== 'ACTIVE' || revisionKey(primary?.currentRevision || '') !== revisionKey(rows[0].revision))) {
     throw new Error('ไม่สามารถเติมรายการอัตโนมัติได้: กรุณาตรวจสอบสถานะ DAR และเอกสารหลัก');
   }
   const today = now.slice(0, 10);
@@ -68,7 +69,7 @@ export function planDarMasterRegistration(
     const revision = row.revision;
     const history = previous ? getMasterRevisionHistory(previous) : [];
     const next: MasterDocument = {
-      ...(previous ? previous : {}), id: row.key, docNo: previous?.docNo || row.docNo, docNameTh: row.docNameTh,
+      ...(previous ? previous : {}), id: previous?.id || row.key, docNo: previous?.docNo || row.docNo, docNameTh: row.docNameTh,
       docNameEn: row.docNameEn, docType: index > 0 && previous ? previous.docType : dar.docType, ownerDept: dar.requestDept,
       currentRevision: revision, effectiveDate: dar.targetEffectiveDate || today,
       reviewDueDate, status: dar.requestType === 'OBSOLETE' ? 'OBSOLETE' : 'ACTIVE',
